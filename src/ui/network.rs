@@ -304,7 +304,7 @@ fn http_activity(
     ui: &mut egui::Ui,
     inspection: &Inspection,
     search: &str,
-    selected_app: &Option<String>,
+    selected_app: &mut Option<String>,
 ) {
     let entries: Vec<Entry> = inspection
         .state
@@ -362,29 +362,45 @@ fn http_activity(
             let active_process = selected_app
                 .as_deref()
                 .filter(|selected| apps.iter().any(|app| app == selected))
-                .or_else(|| apps.first().map(String::as_str));
+                .map(str::to_owned)
+                .or_else(|| apps.first().cloned());
             if ui.available_width() >= 900.0 {
                 ui.columns(2, |columns| {
-                    request_app_list(&mut columns[0], &apps, active_process);
-                    request_details(&mut columns[1], &entries, active_process);
+                    request_app_list(
+                        &mut columns[0],
+                        &apps,
+                        active_process.as_deref(),
+                        selected_app,
+                    );
+                    request_details(&mut columns[1], &entries, active_process.as_deref());
                 });
             } else {
-                request_app_list(ui, &apps, active_process);
+                request_app_list(ui, &apps, active_process.as_deref(), selected_app);
                 ui.add_space(12.0);
-                request_details(ui, &entries, active_process);
+                request_details(ui, &entries, active_process.as_deref());
             }
         });
 }
 
-fn request_app_list(ui: &mut egui::Ui, apps: &[String], active: Option<&str>) {
+fn request_app_list(
+    ui: &mut egui::Ui,
+    apps: &[String],
+    active: Option<&str>,
+    selected: &mut Option<String>,
+) {
     egui::ScrollArea::vertical()
         .id_salt("network_http_apps")
         .max_height(240.0)
         .show(ui, |ui| {
             for app in apps {
                 let count = app.as_str();
-                ui.selectable_label(active == Some(app.as_str()), RichText::new(app).strong())
-                    .on_hover_text(format!("Requests captured from {count}"));
+                if ui
+                    .selectable_label(active == Some(app.as_str()), RichText::new(app).strong())
+                    .on_hover_text(format!("Requests captured from {count}"))
+                    .clicked()
+                {
+                    *selected = Some(app.clone());
+                }
             }
         });
 }
