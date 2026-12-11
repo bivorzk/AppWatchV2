@@ -26,13 +26,15 @@ pub const CONNECTION_INACTIVITY: Seconds = 30;
 pub const MAX_OWNER_LOOKUPS: u32 = 3;
 /// How long the traffic worker waits for a packet before doing housekeeping.
 pub const TRAFFIC_WAIT: Duration = Duration::from_millis(250);
+pub const TRAFFIC_HISTORY_REFRESH: Duration = Duration::from_secs(10);
 pub const TRAFFIC_FLUSH_INTERVAL: Seconds = 10;
 /// Traffic history is stored in buckets of this length.
 pub const TRAFFIC_BUCKET: Seconds = SECONDS_PER_MINUTE;
 pub const MAX_LISTED_CONNECTIONS: usize = 200;
 
 pub const TIMELINE_WINDOW: Seconds = SECONDS_PER_DAY;
-pub const BOOT_HISTORY_WINDOW: Seconds = 7 * SECONDS_PER_DAY;
+pub const STATS_WINDOW: Seconds = 7 * SECONDS_PER_DAY;
+pub const BOOT_HISTORY_WINDOW: Seconds = 30 * SECONDS_PER_DAY;
 pub const MAX_TIMELINE_LANES: usize = 8;
 
 /// `%LOCALAPPDATA%\AppWatch\appwatch.db`, creating the folder if needed.

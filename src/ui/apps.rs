@@ -1,49 +1,170 @@
 use eframe::egui::{self, RichText};
 
 use super::{format, theme};
-use crate::domain::AppStats;
+use crate::{
+    domain::{AppStats, Session},
+    units::Timestamp,
+};
 
-pub fn show(ui: &mut egui::Ui, stats: &[AppStats], search: &mut String) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Period {
+    AllTime,
+    Today,
+    Week,
+}
+
+impl Period {
+    fn label(self) -> &'static str {
+        match self {
+            Self::AllTime => "All time",
+            Self::Today => "Today",
+            Self::Week => "Last 7 days",
+        }
+    }
+    fn since(self, now: Timestamp) -> Option<Timestamp> {
+        match self {
+            Self::AllTime => None,
+            Self::Today => chrono::DateTime::from_timestamp(now, 0)
+                .and_then(|at| {
+                    at.with_timezone(&chrono::Local)
+                        .date_naive()
+                        .and_hms_opt(0, 0, 0)
+                })
+                .map(|midnight| midnight.and_utc().timestamp()),
+            Self::Week => Some(now - 604_800),
+        }
+    }
+}
+
+pub fn show(
+    ui: &mut egui::Ui,
+    stats: &[AppStats],
+    sessions: &[Session],
+    search: &mut String,
+    now: Timestamp,
+    period: &mut Period,
+) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            show_content(ui, stats, sessions, search, now, period);
+        });
+}
+
+fn show_content(
+    ui: &mut egui::Ui,
+    stats: &[AppStats],
+    sessions: &[Session],
+    search: &mut String,
+    now: Timestamp,
+    period: &mut Period,
+) {
     ui.label(RichText::new("App activity").size(28.0).strong());
     ui.label(RichText::new("A closer look at how you spend your time.").color(theme::MUTED));
     ui.add_space(22.0);
-
-    let active: i64 = stats.iter().map(|app| app.active_seconds).sum();
-    let sessions: i64 = stats.iter().map(|app| app.session_count).sum();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("View").color(theme::MUTED));
+        for option in [Period::AllTime, Period::Today, Period::Week] {
+            ui.selectable_value(period, option, option.label());
+        }
+    });
+    let since = period.since(now);
+    let period_sessions: Vec<_> = sessions
+        .iter()
+        .filter(|session| since.is_none_or(|start| session.end >= start))
+        .collect();
+    let active = if since.is_none() {
+        stats.iter().map(|app| app.active_seconds).sum()
+    } else {
+        period_sessions
+            .iter()
+            .map(|session| session.active_seconds)
+            .sum()
+    };
+    let session_count = if since.is_none() {
+        stats.iter().map(|app| app.session_count).sum()
+    } else {
+        period_sessions.len() as i64
+    };
+    let tracked_apps = if since.is_none() {
+        stats.len()
+    } else {
+        period_sessions
+            .iter()
+            .map(|session| session.app.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    };
     egui::Frame::new()
         .fill(theme::PANEL)
         .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
         .corner_radius(6)
         .inner_margin(18)
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.columns(3, |columns| {
                 metric(
-                    ui,
+                    &mut columns[0],
                     "Active time",
                     &format::duration(active),
                     "Foreground time, excluding idle",
                 );
-                ui.add_space(48.0);
                 metric(
-                    ui,
+                    &mut columns[1],
                     "Tracked apps",
-                    &stats.len().to_string(),
+                    &tracked_apps.to_string(),
                     "Apps with recorded activity",
                 );
-                ui.add_space(48.0);
                 metric(
-                    ui,
+                    &mut columns[2],
                     "Sessions",
-                    &sessions.to_string(),
+                    &session_count.to_string(),
                     "Foreground visits across all apps",
                 );
             });
         });
+    let mut top: Vec<(&str, i64, String)> = if since.is_none() {
+        stats
+            .iter()
+            .map(|app| {
+                (
+                    app.app.as_str(),
+                    app.active_seconds,
+                    format::duration(app.active_seconds),
+                )
+            })
+            .collect()
+    } else {
+        let mut totals = std::collections::HashMap::<&str, i64>::new();
+        for session in &period_sessions {
+            *totals.entry(session.app.as_str()).or_default() += session.active_seconds;
+        }
+        totals
+            .into_iter()
+            .map(|(name, value)| (name, value, format::duration(value)))
+            .collect()
+    };
+    top.sort_by(|a, b| b.1.cmp(&a.1));
+    top.truncate(5);
+    top.retain(|row| row.1 > 0);
+    if !top.is_empty() {
+        ui.add_space(22.0);
+        ui.label(RichText::new("Most active apps").size(19.0).strong());
+        ui.label(
+            RichText::new(format!(
+                "{} active time, compared with your most used app.",
+                period.label()
+            ))
+            .color(theme::MUTED),
+        );
+        ui.add_space(8.0);
+        bars(ui, &top);
+    }
     ui.add_space(22.0);
     ui.horizontal_wrapped(|ui| {
         ui.vertical(|ui| {
             ui.label(RichText::new("Your apps").size(19.0).strong());
-            ui.label(RichText::new("All-time usage ? sorted by active time").color(theme::MUTED));
+            ui.label(RichText::new("All-time usage, sorted by active time").color(theme::MUTED));
         });
         ui.add_space(24.0);
         ui.add(
@@ -70,8 +191,8 @@ pub fn show(ui: &mut egui::Ui, stats: &[AppStats], search: &mut String) {
         empty(ui, "No matching apps", "Try a different search term.");
         return;
     }
-    egui::ScrollArea::both()
-        .auto_shrink([false, false])
+    egui::ScrollArea::horizontal()
+        .id_salt("app_stats_scroll")
         .show(ui, |ui| {
             egui::Grid::new("app_stats")
                 .striped(true)
@@ -103,6 +224,26 @@ pub fn show(ui: &mut egui::Ui, stats: &[AppStats], search: &mut String) {
                     }
                 });
         });
+}
+
+pub(super) fn bars(ui: &mut egui::Ui, rows: &[(&str, i64, String)]) {
+    let max = rows.iter().map(|row| row.1).max().unwrap_or(0);
+    if max <= 0 {
+        return;
+    }
+    for (name, value, display) in rows {
+        ui.horizontal(|ui| {
+            ui.add_sized([150.0, 20.0], egui::Label::new(*name).truncate())
+                .on_hover_text(*name);
+            let width = (ui.available_width() - 115.0).max(100.0);
+            ui.add_sized(
+                [width, 12.0],
+                egui::ProgressBar::new((*value as f32 / max as f32).clamp(0.0, 1.0))
+                    .fill(theme::ACCENT),
+            );
+            ui.label(RichText::new(display).color(theme::TEXT));
+        });
+    }
 }
 
 fn metric(ui: &mut egui::Ui, label: &str, value: &str, detail: &str) {
