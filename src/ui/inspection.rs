@@ -121,12 +121,13 @@ fn request_list(
                     .striped(true)
                     .spacing([20.0, 8.0])
                     .show(ui, |ui| {
-                        for label in ["Time", "Method", "Status", "URL"] {
+                        for label in ["Time", "Process", "Method", "Status", "JA4", "URL"] {
                             ui.label(RichText::new(label).small().color(theme::MUTED));
                         }
                         ui.end_row();
                         for entry in entries.iter().rev() {
                             ui.label(format::local_time(entry.at));
+                            ui.label(&entry.process);
                             ui.label(RichText::new(&entry.method).color(theme::ACCENT));
                             ui.label(entry.status.map_or_else(
                                 || {
@@ -137,6 +138,13 @@ fn request_list(
                                     }
                                 },
                                 |status| status.to_string(),
+                            ));
+                            ui.label(RichText::new(entry.ja4.as_deref().unwrap_or("—")).color(
+                                if entry.ja4_outlier {
+                                    theme::WARNING
+                                } else {
+                                    theme::MUTED
+                                },
                             ));
                             if ui
                                 .selectable_label(*selected == Some(entry.id), &entry.url)
@@ -160,6 +168,20 @@ fn request_details(
         ui.add_space(22.0);
         ui.label(RichText::new("Request headers").size(19.0).strong());
         ui.label(RichText::new(&entry.url).color(theme::MUTED));
+        if let Some(ja4) = &entry.ja4 {
+            ui.label(
+                RichText::new(if entry.ja4_outlier {
+                    format!("JA4: {ja4}  ·  differs from this client baseline")
+                } else {
+                    format!("JA4: {ja4}")
+                })
+                .color(if entry.ja4_outlier {
+                    theme::WARNING
+                } else {
+                    theme::MUTED
+                }),
+            );
+        }
         ui.add_space(8.0);
         if entry.headers.is_empty() {
             ui.label("No headers recorded.");
