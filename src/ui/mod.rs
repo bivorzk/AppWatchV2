@@ -92,6 +92,8 @@ pub struct AppWatchUi {
     launch_args: String,
     relaunch_pid: String,
     launch_message: Option<String>,
+    network_search: String,
+    network_selected_app: Option<String>,
 }
 
 impl AppWatchUi {
@@ -123,6 +125,8 @@ impl AppWatchUi {
             launch_args: String::new(),
             relaunch_pid: String::new(),
             launch_message: None,
+            network_search: String::new(),
+            network_selected_app: None,
         }
     }
 
@@ -263,9 +267,13 @@ impl AppWatchUi {
                 &mut self.stats_period,
             ),
             Tab::Timeline => timeline::show(ui, &self.snapshot.sessions, self.clock.now()),
-            Tab::Network => {
-                network::show(ui, &self.traffic.snapshot(), &self.snapshot.traffic_history)
-            }
+            Tab::Network => network::show(
+                ui,
+                &self.traffic.snapshot(),
+                &self.snapshot.traffic_history,
+                &mut self.network_search,
+                &mut self.network_selected_app,
+            ),
             Tab::Requests => inspection::show(
                 ui,
                 &self.inspection,
