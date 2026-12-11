@@ -2,6 +2,7 @@ use eframe::egui::{self, RichText};
 
 use super::{apps, format, theme};
 use crate::{
+    inspection::{Entry, Inspection},
     network::{AppTraffic, Connection, Protocol},
     traffic::TrafficSnapshot,
 };
@@ -10,6 +11,7 @@ pub fn show(
     ui: &mut egui::Ui,
     live: &TrafficSnapshot,
     history: &[AppTraffic],
+    inspection: &Inspection,
     search: &mut String,
     selected_app: &mut Option<String>,
 ) {
@@ -44,6 +46,7 @@ pub fn show(
             }
             totals(ui, live);
             application_workspace(ui, live, search, selected_app);
+            http_activity(ui, inspection, search, selected_app);
             saved_traffic(ui, history);
         });
 }
@@ -295,6 +298,141 @@ fn connection_kind(protocol: &Protocol, remote_port: u16) -> &'static str {
         (Protocol::Udp, _) => "UDP",
         (Protocol::Quic, _) => "QUIC",
     }
+}
+
+fn http_activity(
+    ui: &mut egui::Ui,
+    inspection: &Inspection,
+    search: &str,
+    selected_app: &Option<String>,
+) {
+    let entries: Vec<Entry> = inspection
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entries
+        .iter()
+        .filter(|entry| !entry.method.is_empty())
+        .cloned()
+        .collect();
+    section(
+        ui,
+        "HTTP requests by application",
+        "Requests captured by the local inspection proxy, grouped by the sending application.",
+    );
+    egui::Frame::new()
+        .fill(theme::PANEL)
+        .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
+        .corner_radius(6)
+        .inner_margin(14)
+        .show(ui, |ui| {
+            ui.set_min_height(330.0);
+            if entries.is_empty() {
+                apps::empty(
+                    ui,
+                    "No HTTP requests captured",
+                    "Start the proxy and route an application through it to see requests here.",
+                );
+                return;
+            }
+            let query = search.trim().to_lowercase();
+            let mut apps: Vec<String> = entries
+                .iter()
+                .map(|entry| entry.process.clone())
+                .filter(|process| process.to_lowercase().contains(&query))
+                .collect();
+            apps.sort();
+            apps.dedup();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} applications · {} requests",
+                        apps.len(),
+                        entries.len()
+                    ))
+                    .color(theme::MUTED),
+                );
+                ui.label(
+                    RichText::new("Uses the application search above")
+                        .small()
+                        .color(theme::MUTED),
+                );
+            });
+            ui.add_space(10.0);
+            let active_process = selected_app
+                .as_deref()
+                .filter(|selected| apps.iter().any(|app| app == selected))
+                .or_else(|| apps.first().map(String::as_str));
+            if ui.available_width() >= 900.0 {
+                ui.columns(2, |columns| {
+                    request_app_list(&mut columns[0], &apps, active_process);
+                    request_details(&mut columns[1], &entries, active_process);
+                });
+            } else {
+                request_app_list(ui, &apps, active_process);
+                ui.add_space(12.0);
+                request_details(ui, &entries, active_process);
+            }
+        });
+}
+
+fn request_app_list(ui: &mut egui::Ui, apps: &[String], active: Option<&str>) {
+    egui::ScrollArea::vertical()
+        .id_salt("network_http_apps")
+        .max_height(240.0)
+        .show(ui, |ui| {
+            for app in apps {
+                let count = app.as_str();
+                ui.selectable_label(active == Some(app.as_str()), RichText::new(app).strong())
+                    .on_hover_text(format!("Requests captured from {count}"));
+            }
+        });
+}
+
+fn request_details(ui: &mut egui::Ui, entries: &[Entry], process: Option<&str>) {
+    let Some(process) = process else {
+        apps::empty(
+            ui,
+            "Select an application",
+            "HTTP request details will appear here.",
+        );
+        return;
+    };
+    let matching: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.process == process)
+        .rev()
+        .collect();
+    ui.label(
+        RichText::new(process)
+            .size(18.0)
+            .strong()
+            .color(theme::ACCENT),
+    );
+    ui.label(RichText::new(format!("{} captured requests", matching.len())).color(theme::MUTED));
+    ui.add_space(6.0);
+    egui::ScrollArea::vertical()
+        .id_salt("network_http_requests")
+        .max_height(240.0)
+        .show(ui, |ui| {
+            table(
+                ui,
+                "network_http_request_table",
+                &["Method", "URL", "Status"],
+                |ui| {
+                    for entry in matching {
+                        ui.label(RichText::new(&entry.method).color(theme::ACCENT));
+                        ui.label(RichText::new(&entry.url).color(theme::TEXT));
+                        ui.label(
+                            entry
+                                .status
+                                .map_or_else(|| "Pending".to_owned(), |status| status.to_string()),
+                        );
+                        ui.end_row();
+                    }
+                },
+            );
+        });
 }
 
 fn saved_traffic(ui: &mut egui::Ui, history: &[AppTraffic]) {

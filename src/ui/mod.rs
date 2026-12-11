@@ -271,6 +271,7 @@ impl AppWatchUi {
                 ui,
                 &self.traffic.snapshot(),
                 &self.snapshot.traffic_history,
+                &self.inspection,
                 &mut self.network_search,
                 &mut self.network_selected_app,
             ),
