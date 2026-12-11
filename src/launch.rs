@@ -1,8 +1,14 @@
 use std::{path::Path, process::Command};
 
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+use windows::Win32::System::{
+    Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    },
+    Threading::{
+        OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    },
 };
 use windows::core::PWSTR;
 
@@ -57,6 +63,42 @@ pub fn relaunch_through_proxy(pid: u32, proxy: &str) -> Result<(), String> {
     let _ = unsafe { windows::Win32::Foundation::CloseHandle(process) };
     result.map_err(|error| format!("could not stop process: {error}"))?;
     launch_through_proxy(&executable, &[], proxy).map(|_| ())
+}
+
+pub fn relaunch_application_through_proxy(name: &str, proxy: &str) -> Result<u32, String> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .map_err(|error| format!("could not enumerate processes: {error}"))?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut matched = Vec::new();
+    if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
+        loop {
+            let length = entry
+                .szExeFile
+                .iter()
+                .position(|character| *character == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let executable = String::from_utf16_lossy(&entry.szExeFile[..length]);
+            if executable
+                .trim_end_matches(".exe")
+                .eq_ignore_ascii_case(name.trim_end_matches(".exe"))
+            {
+                matched.push(entry.th32ProcessID);
+            }
+            if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(snapshot) };
+    let pid = matched
+        .into_iter()
+        .find(|pid| *pid != std::process::id())
+        .ok_or_else(|| format!("could not find a running process named {name}"))?;
+    relaunch_through_proxy(pid, proxy)?;
+    Ok(pid)
 }
 
 pub fn detect_frameworks(executable: &Path) -> Frameworks {

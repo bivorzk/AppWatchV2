@@ -94,6 +94,7 @@ pub struct AppWatchUi {
     launch_message: Option<String>,
     network_search: String,
     network_selected_app: Option<String>,
+    network_action_message: Option<String>,
 }
 
 impl AppWatchUi {
@@ -127,6 +128,7 @@ impl AppWatchUi {
             launch_message: None,
             network_search: String::new(),
             network_selected_app: None,
+            network_action_message: None,
         }
     }
 
@@ -274,6 +276,7 @@ impl AppWatchUi {
                 &self.inspection,
                 &mut self.network_search,
                 &mut self.network_selected_app,
+                &mut self.network_action_message,
             ),
             Tab::Requests => inspection::show(
                 ui,

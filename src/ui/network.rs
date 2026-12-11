@@ -14,6 +14,7 @@ pub fn show(
     inspection: &Inspection,
     search: &mut String,
     selected_app: &mut Option<String>,
+    action_message: &mut Option<String>,
 ) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -45,7 +46,10 @@ pub fn show(
                 ui.add_space(12.0);
             }
             totals(ui, live);
-            application_workspace(ui, live, search, selected_app);
+            application_workspace(ui, live, search, selected_app, action_message);
+            if let Some(message) = action_message.as_deref() {
+                ui.label(RichText::new(message).color(theme::ACCENT));
+            }
             http_activity(ui, inspection, search, selected_app);
             saved_traffic(ui, history);
         });
@@ -83,6 +87,7 @@ fn application_workspace(
     live: &TrafficSnapshot,
     search: &mut String,
     selected_app: &mut Option<String>,
+    action_message: &mut Option<String>,
 ) {
     section(
         ui,
@@ -126,11 +131,11 @@ fn application_workspace(
             ui.add_space(12.0);
             if ui.available_width() >= 900.0 {
                 ui.columns(2, |columns| {
-                    app_rail(&mut columns[0], &filtered, selected_app);
+                    app_rail(&mut columns[0], &filtered, selected_app, action_message);
                     app_detail(&mut columns[1], live, selected_for_detail.as_deref());
                 });
             } else {
-                app_rail(ui, &filtered, selected_app);
+                app_rail(ui, &filtered, selected_app, action_message);
                 ui.add_space(14.0);
                 app_detail(ui, live, selected_for_detail.as_deref());
             }
@@ -141,6 +146,7 @@ fn app_rail(
     ui: &mut egui::Ui,
     rows: &[&crate::traffic::AppTrafficRow],
     selected: &mut Option<String>,
+    action_message: &mut Option<String>,
 ) {
     egui::ScrollArea::vertical()
         .id_salt("network_app_rail")
@@ -152,12 +158,32 @@ fn app_rail(
             }
             for row in rows {
                 let active = selected.as_deref() == Some(row.app.as_str());
-                if ui
-                    .selectable_label(active, RichText::new(row.app.as_str()).strong())
-                    .clicked()
-                {
+                let response =
+                    ui.selectable_label(active, RichText::new(row.app.as_str()).strong());
+                if response.clicked() {
                     *selected = Some(row.app.as_str().to_owned());
                 }
+                let process = row.app.as_str().to_owned();
+                response.context_menu(|ui| {
+                    if ui.button("Relaunch through proxy").clicked() {
+                        *action_message = Some(
+                            match crate::launch::relaunch_application_through_proxy(
+                                &process,
+                                &format!("http://{}", crate::inspection::ADDRESS),
+                            ) {
+                                Ok(pid) => {
+                                    format!("Relaunched {process} (PID {pid}) through the proxy.")
+                                }
+                                Err(error) => error,
+                            },
+                        );
+                        ui.close();
+                    }
+                    if ui.button("Copy process name").clicked() {
+                        ui.ctx().copy_text(process.clone());
+                        ui.close();
+                    }
+                });
                 ui.label(
                     RichText::new(format!(
                         "↑ {}/s   ↓ {}/s   ·   {} flows",
