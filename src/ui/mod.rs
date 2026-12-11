@@ -88,6 +88,10 @@ pub struct AppWatchUi {
     inspection: crate::inspection::Inspection,
     selected_request: Option<u64>,
     stats_period: apps::Period,
+    launch_executable: String,
+    launch_args: String,
+    relaunch_pid: String,
+    launch_message: Option<String>,
 }
 
 impl AppWatchUi {
@@ -115,6 +119,10 @@ impl AppWatchUi {
             inspection: crate::inspection::Inspection::default(),
             selected_request: None,
             stats_period: apps::Period::AllTime,
+            launch_executable: String::new(),
+            launch_args: String::new(),
+            relaunch_pid: String::new(),
+            launch_message: None,
         }
     }
 
@@ -258,7 +266,15 @@ impl AppWatchUi {
             Tab::Network => {
                 network::show(ui, &self.traffic.snapshot(), &self.snapshot.traffic_history)
             }
-            Tab::Requests => inspection::show(ui, &self.inspection, &mut self.selected_request),
+            Tab::Requests => inspection::show(
+                ui,
+                &self.inspection,
+                &mut self.selected_request,
+                &mut self.launch_executable,
+                &mut self.launch_args,
+                &mut self.relaunch_pid,
+                &mut self.launch_message,
+            ),
             Tab::System => system::show(
                 ui,
                 &self.snapshot.boot_events,

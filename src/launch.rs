@@ -1,0 +1,142 @@
+use std::{path::Path, process::Command};
+
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+};
+use windows::core::PWSTR;
+
+const MAX_PATH_UTF16: usize = 32_768;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Frameworks {
+    pub chromium: bool,
+    pub electron_or_cef: bool,
+    pub qt_web_engine: bool,
+    pub webview2: bool,
+}
+
+impl Frameworks {}
+
+pub fn launch_through_proxy(
+    executable: &Path,
+    arguments: &[String],
+    proxy: &str,
+) -> Result<u32, String> {
+    let mut command = Command::new(executable);
+    if let Some(directory) = executable.parent() {
+        command.current_dir(directory);
+    }
+    command.args(arguments);
+    apply_proxy_settings(&mut command, executable, proxy);
+    command
+        .spawn()
+        .map(|child| child.id())
+        .map_err(|error| format!("could not start {}: {error}", executable.display()))
+}
+
+pub fn relaunch_through_proxy(pid: u32, proxy: &str) -> Result<(), String> {
+    if pid == std::process::id() {
+        return Err("AppWatch cannot relaunch itself".into());
+    }
+    let executable = image_path(pid).ok_or_else(|| "executable path is unavailable".to_owned())?;
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            pid,
+        )
+    }
+    .map_err(|error| format!("could not open process: {error}"))?;
+    let result = unsafe { TerminateProcess(process, 0) };
+    if result.is_ok() {
+        unsafe {
+            WaitForSingleObject(process, 5_000);
+        }
+    }
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(process) };
+    result.map_err(|error| format!("could not stop process: {error}"))?;
+    launch_through_proxy(&executable, &[], proxy).map(|_| ())
+}
+
+pub fn detect_frameworks(executable: &Path) -> Frameworks {
+    let directory = executable.parent().unwrap_or_else(|| Path::new("."));
+    let chromium = has_chromium_files(directory);
+    let nested_chromium = std::fs::read_dir(directory).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().is_dir() && has_chromium_files(&entry.path()))
+    });
+    Frameworks {
+        chromium,
+        electron_or_cef: chromium || nested_chromium,
+        qt_web_engine: ["Qt5WebEngineCore.dll", "Qt6WebEngineCore.dll"]
+            .iter()
+            .any(|name| directory.join(name).exists()),
+        webview2: [
+            directory.join("WebView2Loader.dll"),
+            directory.join("runtimes/win-x64/native/WebView2Loader.dll"),
+            directory.join("runtimes/win-x86/native/WebView2Loader.dll"),
+            directory.join("runtimes/win-arm64/native/WebView2Loader.dll"),
+        ]
+        .iter()
+        .any(|path| path.exists()),
+    }
+}
+
+fn apply_proxy_settings(command: &mut Command, executable: &Path, proxy: &str) {
+    command.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
+    let frameworks = detect_frameworks(executable);
+    let flags = format!("--proxy-server={proxy} --disable-quic");
+    if frameworks.electron_or_cef {
+        command
+            .arg(format!("--proxy-server={proxy}"))
+            .arg("--disable-quic");
+    }
+    if frameworks.qt_web_engine {
+        command.env("QTWEBENGINE_CHROMIUM_FLAGS", &flags);
+    }
+    if frameworks.webview2 {
+        command.env("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &flags);
+    }
+}
+
+fn has_chromium_files(directory: &Path) -> bool {
+    [
+        directory.join("chrome_elf.dll"),
+        directory.join("libcef.dll"),
+        directory.join("resources/app.asar"),
+    ]
+    .iter()
+    .any(|path| path.exists())
+        || (directory.join("icudtl.dat").exists() && directory.join("resources.pak").exists())
+}
+
+fn image_path(pid: u32) -> Option<std::path::PathBuf> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    let mut buffer = vec![0_u16; MAX_PATH_UTF16];
+    let mut length = buffer.len() as u32;
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            Default::default(),
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(process) };
+    result
+        .is_ok()
+        .then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_plain_executable_without_browser_runtime() {
+        let path = std::env::temp_dir().join("appwatch-plain.exe");
+        assert_eq!(detect_frameworks(&path), Frameworks::default());
+    }
+}
