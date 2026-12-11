@@ -1,0 +1,258 @@
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use crate::{
+    config::{CONNECTION_INACTIVITY, MAX_LISTED_CONNECTIONS, MAX_OWNER_LOOKUPS, TRAFFIC_BUCKET},
+    domain::AppName,
+    network::{Bytes, Connection, Direction, Packet, Protocol},
+    ports::{SocketOwners, TrafficView},
+    units::Timestamp,
+};
+
+const UNATTRIBUTED: &str = "(unknown)";
+
+fn unattributed() -> AppName {
+    AppName::new(UNATTRIBUTED)
+}
+
+/// Traffic to persist for one app, protocol and time bucket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrafficDelta {
+    pub app: AppName,
+    pub protocol: Protocol,
+    pub bucket: Timestamp,
+    pub sent: Bytes,
+    pub received: Bytes,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppTrafficRow {
+    pub app: AppName,
+    pub sent: Bytes,
+    pub received: Bytes,
+    pub upload_rate: Bytes,
+    pub download_rate: Bytes,
+    pub connections: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TrafficSnapshot {
+    pub apps: Vec<AppTrafficRow>,
+    pub connections: Vec<Connection>,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct AppTotals {
+    sent: Bytes,
+    received: Bytes,
+    sent_at_tick: Bytes,
+    received_at_tick: Bytes,
+    upload_rate: Bytes,
+    download_rate: Bytes,
+}
+
+struct TrackedConnection {
+    connection: Connection,
+    owner_lookups: u32,
+}
+
+/// Attributes packets to apps and keeps live totals, rates and open connections.
+#[derive(Default)]
+pub struct TrafficTracker {
+    connections: HashMap<crate::network::FlowKey, TrackedConnection>,
+    totals: HashMap<AppName, AppTotals>,
+    unsaved: HashMap<(AppName, Protocol, Timestamp), (Bytes, Bytes)>,
+    last_tick: Option<Timestamp>,
+}
+
+impl TrafficTracker {
+    pub fn process(&mut self, packet: &Packet, owners: &dyn SocketOwners) {
+        let tracked = self.connections.entry(packet.flow).or_insert_with(|| TrackedConnection {
+            connection: Connection { app: None, flow: packet.flow, sent: 0, received: 0, last_seen: packet.at },
+            owner_lookups: 0,
+        });
+        if tracked.connection.app.is_none() && tracked.owner_lookups < MAX_OWNER_LOOKUPS {
+            tracked.owner_lookups += 1;
+            tracked.connection.app = owners.owner(&packet.flow);
+        }
+
+        let (sent, received) = match packet.direction {
+            Direction::Outbound => (packet.size, 0),
+            Direction::Inbound => (0, packet.size),
+        };
+        let connection = &mut tracked.connection;
+        connection.last_seen = packet.at;
+        connection.sent += sent;
+        connection.received += received;
+        let app = connection.app.clone().unwrap_or_else(unattributed);
+
+        let totals = self.totals.entry(app.clone()).or_default();
+        totals.sent += sent;
+        totals.received += received;
+
+        let bucket = packet.at - packet.at.rem_euclid(TRAFFIC_BUCKET);
+        let unsaved = self.unsaved.entry((app, packet.flow.protocol, bucket)).or_default();
+        unsaved.0 += sent;
+        unsaved.1 += received;
+
+        if packet.ends_flow {
+            self.connections.remove(&packet.flow);
+        }
+    }
+
+    /// Drops idle connections and recomputes per-app rates since the previous tick.
+    pub fn tick(&mut self, now: Timestamp) {
+        self.connections.retain(|_, tracked| now - tracked.connection.last_seen < CONNECTION_INACTIVITY);
+        let elapsed = self.last_tick.replace(now).map_or(1, |previous| (now - previous).max(1));
+        for totals in self.totals.values_mut() {
+            totals.upload_rate = (totals.sent - totals.sent_at_tick) / elapsed;
+            totals.download_rate = (totals.received - totals.received_at_tick) / elapsed;
+            totals.sent_at_tick = totals.sent;
+            totals.received_at_tick = totals.received;
+        }
+    }
+
+    pub fn snapshot(&self) -> TrafficSnapshot {
+        let mut open: HashMap<AppName, usize> = HashMap::new();
+        for tracked in self.connections.values() {
+            *open.entry(tracked.connection.app.clone().unwrap_or_else(unattributed)).or_default() += 1;
+        }
+        let mut apps: Vec<_> = self
+            .totals
+            .iter()
+            .map(|(app, totals)| AppTrafficRow {
+                app: app.clone(),
+                sent: totals.sent,
+                received: totals.received,
+                upload_rate: totals.upload_rate,
+                download_rate: totals.download_rate,
+                connections: open.get(app).copied().unwrap_or(0),
+            })
+            .collect();
+        apps.sort_by_key(|row| Reverse((row.upload_rate + row.download_rate, row.sent + row.received)));
+
+        let mut connections: Vec<_> = self.connections.values().map(|tracked| tracked.connection.clone()).collect();
+        connections.sort_by_key(|connection| Reverse(connection.last_seen));
+        connections.truncate(MAX_LISTED_CONNECTIONS);
+        TrafficSnapshot { apps, connections, error: None }
+    }
+
+    /// Takes the traffic not yet written to storage.
+    pub fn drain_unsaved(&mut self) -> Vec<TrafficDelta> {
+        self.unsaved
+            .drain()
+            .map(|((app, protocol, bucket), (sent, received))| TrafficDelta { app, protocol, bucket, sent, received })
+            .collect()
+    }
+
+    /// Puts back deltas whose write failed so they are retried on the next flush.
+    pub fn requeue(&mut self, deltas: Vec<TrafficDelta>) {
+        for delta in deltas {
+            let unsaved = self.unsaved.entry((delta.app, delta.protocol, delta.bucket)).or_default();
+            unsaved.0 += delta.sent;
+            unsaved.1 += delta.received;
+        }
+    }
+}
+
+/// Latest snapshot shared between the traffic worker and the UI.
+#[derive(Clone, Default)]
+pub struct SharedTraffic(Arc<Mutex<TrafficSnapshot>>);
+
+impl SharedTraffic {
+    pub fn publish(&self, snapshot: TrafficSnapshot) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = snapshot;
+    }
+}
+
+impl TrafficView for SharedTraffic {
+    fn snapshot(&self) -> TrafficSnapshot {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::network::FlowKey;
+
+    struct Owner {
+        app: Option<&'static str>,
+        lookups: Cell<u32>,
+    }
+
+    impl SocketOwners for Owner {
+        fn owner(&self, _: &FlowKey) -> Option<AppName> {
+            self.lookups.set(self.lookups.get() + 1);
+            self.app.map(AppName::new)
+        }
+    }
+
+    fn owner(app: Option<&'static str>) -> Owner {
+        Owner { app, lookups: Cell::new(0) }
+    }
+
+    fn packet(at: Timestamp, direction: Direction, size: Bytes) -> Packet {
+        Packet {
+            at,
+            flow: FlowKey {
+                protocol: Protocol::Tcp,
+                local: "192.168.1.10:50000".parse().unwrap(),
+                remote: "1.1.1.1:443".parse().unwrap(),
+            },
+            direction,
+            size,
+            ends_flow: false,
+        }
+    }
+
+    #[test]
+    fn counts_both_directions_for_the_owning_app() {
+        let (mut tracker, owners) = (TrafficTracker::default(), owner(Some("browser")));
+        tracker.process(&packet(100, Direction::Outbound, 100), &owners);
+        tracker.process(&packet(101, Direction::Inbound, 250), &owners);
+
+        let snapshot = tracker.snapshot();
+        let row = &snapshot.apps[0];
+        assert_eq!((row.app.as_str(), row.sent, row.received, row.connections), ("browser", 100, 250, 1));
+        assert_eq!(tracker.drain_unsaved().iter().map(|d| (d.sent, d.received)).collect::<Vec<_>>(), [(100, 250)]);
+    }
+
+    #[test]
+    fn rate_is_bytes_since_the_previous_tick() {
+        let (mut tracker, owners) = (TrafficTracker::default(), owner(Some("a")));
+        tracker.tick(100);
+        tracker.process(&packet(101, Direction::Inbound, 900), &owners);
+        tracker.tick(102);
+        assert_eq!(tracker.snapshot().apps[0].download_rate, 450);
+    }
+
+    #[test]
+    fn fin_and_inactivity_close_connections() {
+        let (mut tracker, owners) = (TrafficTracker::default(), owner(Some("a")));
+        let mut closing = packet(100, Direction::Outbound, 1);
+        closing.ends_flow = true;
+        tracker.process(&closing, &owners);
+        assert!(tracker.snapshot().connections.is_empty());
+
+        tracker.process(&packet(100, Direction::Outbound, 1), &owners);
+        tracker.tick(100 + CONNECTION_INACTIVITY);
+        assert!(tracker.snapshot().connections.is_empty());
+    }
+
+    #[test]
+    fn unresolved_owner_is_retried_a_limited_number_of_times() {
+        let (mut tracker, owners) = (TrafficTracker::default(), owner(None));
+        for at in 0..10 {
+            tracker.process(&packet(at, Direction::Outbound, 1), &owners);
+        }
+        assert_eq!(owners.lookups.get(), MAX_OWNER_LOOKUPS);
+        assert_eq!(tracker.snapshot().apps[0].app.as_str(), UNATTRIBUTED);
+    }
+}

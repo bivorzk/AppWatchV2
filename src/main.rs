@@ -1,53 +1,63 @@
-mod db;
-mod process;
-mod theme;
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui;
+mod clock;
+mod config;
+mod domain;
+mod error;
+mod monitor;
+mod network;
+mod platform;
+mod ports;
+mod storage;
+mod tracker;
+mod traffic;
+mod traffic_monitor;
+mod ui;
+mod units;
 
-struct App {
-    db: db::Database,
-    apps: Vec<process::ProcessInfo>,
-}
+use std::error::Error;
 
-impl App {
-    fn refresh(&mut self) {
-        let open = process::open_application_pids().unwrap_or_default();
-        self.apps = process::list_processes()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| open.contains(&p.pid))
-            .collect();
-    }
-}
+use clock::SystemClock;
+use monitor::Monitor;
+use platform::{
+    EventLogBootEvents, IpHelperSocketOwners, WinDivertCapture, WindowsForeground, WindowsIdle, WindowsRunning,
+};
+use storage::SqliteStore;
+use traffic::{SharedTraffic, TrafficSnapshot};
+use traffic_monitor::TrafficMonitor;
+use ui::AppWatchUi;
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("AppWatch v2").font(theme::bold_font(18.0)).color(theme::ACCENT));
-                if ui.button("Refresh").clicked() {
-                    self.refresh();
-                }
-            });
-            ui.separator();
-            for p in &self.apps {
-                ui.label(format!("{} [PID: {}]", p.name, p.pid));
-            }
-        });
-        let _ = &self.db; // sessions tracking is the next step
-    }
-}
+fn main() -> Result<(), Box<dyn Error>> {
+    let database = config::database_path()?;
+    Monitor::new(WindowsForeground, WindowsIdle, WindowsRunning, SystemClock, SqliteStore::open(&database)?)
+        .spawn();
 
-fn main() -> eframe::Result {
-    let db = db::Database::open("appwatch.db").expect("open database");
-    eframe::run_native(
-        "AppWatch v2",
-        eframe::NativeOptions::default(),
-        Box::new(|cc| {
-            theme::apply_theme(&cc.egui_ctx);
-            let mut app = App { db, apps: Vec::new() };
-            app.refresh();
-            Ok(Box::new(app))
+    let traffic = SharedTraffic::default();
+    match WinDivertCapture::start() {
+        Ok(source) => {
+            let store = SqliteStore::open(&database)?;
+            TrafficMonitor::new(source, IpHelperSocketOwners, SystemClock, store, traffic.clone()).spawn();
+        }
+        Err(error) => traffic.publish(TrafficSnapshot {
+            error: Some(format!("Network capture unavailable (start AppWatch as administrator): {error}")),
+            ..Default::default()
         }),
-    )
+    }
+
+    let ui_store = SqliteStore::open(&database)?;
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title(config::APP_TITLE)
+            .with_inner_size(config::WINDOW_SIZE),
+        ..Default::default()
+    };
+    eframe::run_native(
+        config::APP_TITLE,
+        options,
+        Box::new(|context| {
+            ui::apply_theme(&context.egui_ctx);
+            Ok(Box::new(AppWatchUi::new(ui_store, EventLogBootEvents, traffic, SystemClock)))
+        }),
+    )?;
+    Ok(())
 }
