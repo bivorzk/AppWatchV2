@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     net::{SocketAddr, TcpStream},
     path::Path,
     process::Command,
@@ -15,6 +16,13 @@ use windows::Win32::System::{
         QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     },
 };
+use windows::Win32::{
+    Foundation::{HWND, LPARAM},
+    UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+    },
+};
+use windows::core::BOOL;
 use windows::core::PWSTR;
 
 const MAX_PATH_UTF16: usize = 32_768;
@@ -118,6 +126,39 @@ pub fn relaunch_application_through_proxy(name: &str, proxy: &str) -> Result<u32
         .ok_or_else(|| format!("could not find a running process named {name}"))?;
     relaunch_through_proxy(pid, proxy)?;
     Ok(pid)
+}
+
+/// Relaunch each distinct process with a visible titled window, excluding AppWatch itself.
+pub fn relaunch_open_apps_through_proxy(proxy: &str) -> Result<(usize, usize), String> {
+    ensure_proxy_available(proxy)?;
+    let mut pids = HashSet::new();
+    unsafe {
+        EnumWindows(
+            Some(collect_visible_pid),
+            LPARAM(&mut pids as *mut _ as isize),
+        )
+    }
+    .map_err(|error| format!("Could not enumerate open applications: {error}"))?;
+    pids.remove(&std::process::id());
+    let (mut succeeded, mut failed) = (0, 0);
+    for pid in pids {
+        match relaunch_through_proxy(pid, proxy) {
+            Ok(()) => succeeded += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    Ok((succeeded, failed))
+}
+
+unsafe extern "system" fn collect_visible_pid(window: HWND, data: LPARAM) -> BOOL {
+    if unsafe { IsWindowVisible(window).as_bool() && GetWindowTextLengthW(window) > 0 } {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        if pid != 0 {
+            unsafe { &mut *(data.0 as *mut HashSet<u32>) }.insert(pid);
+        }
+    }
+    true.into()
 }
 
 pub fn detect_frameworks(executable: &Path) -> Frameworks {

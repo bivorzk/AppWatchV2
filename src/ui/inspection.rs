@@ -16,6 +16,16 @@ pub fn show(
 ) {
     let trust_confirm_id = egui::Id::new("inspection_trust_confirm");
     let trust_result_id = egui::Id::new("inspection_trust_result");
+    let relaunch_all_id = egui::Id::new("inspection_relaunch_all_confirm");
+    let relaunch_all_result_id = egui::Id::new("inspection_relaunch_all_result");
+    let mut confirm_relaunch_all = ui.data_mut(|data| data.get_temp::<bool>(relaunch_all_id).unwrap_or(false));
+    let relaunch_all_result = ui.data_mut(|data| {
+        data.get_temp::<Arc<Mutex<Option<String>>>>(relaunch_all_result_id).unwrap_or_else(|| {
+            let result = Arc::new(Mutex::new(None));
+            data.insert_temp(relaunch_all_result_id, result.clone());
+            result
+        })
+    });
     let mut confirm_trust = ui.data_mut(|data| data.get_temp::<bool>(trust_confirm_id).unwrap_or(false));
     let trust_result = ui.data_mut(|data| {
         data.get_temp::<Arc<Mutex<Option<String>>>>(trust_result_id).unwrap_or_else(|| {
@@ -91,7 +101,9 @@ pub fn show(
                         Err(_) => *message = Some("Enter a numeric process ID.".to_owned()),
                     }
                 }
+                if ui.button("Relaunch all open apps…").clicked() { confirm_relaunch_all = true; }
             });
+            if let Some(result) = relaunch_all_result.lock().unwrap_or_else(|e| e.into_inner()).as_deref() { ui.label(result); }
             if let Some(value) = ui.data(|data| data.get_temp::<u32>(confirm_id)) {
                 ui.colored_label(theme::WARNING, format!("Relaunching PID {value} force-closes it and starts it again through the proxy without its original arguments. Unsaved work in that process is lost."));
                 ui.horizontal(|ui| {
@@ -141,7 +153,30 @@ pub fn show(
                 });
             });
     }
+    if confirm_relaunch_all {
+        egui::Window::new("Relaunch all open apps?")
+            .collapsible(false).resizable(false).show(ui.ctx(), |ui| {
+                ui.label("This force-closes processes with visible windows and restarts them through the proxy without their original arguments. Unsaved work may be lost, and games with anti-cheat may object to proxying. Save your work first.");
+                ui.horizontal(|ui| {
+                    if ui.button("Force close and relaunch all").clicked() {
+                        let result = relaunch_all_result.clone();
+                        let context = ui.ctx().clone();
+                        *result.lock().unwrap_or_else(|e| e.into_inner()) = Some("Relaunching open applications…".into());
+                        std::thread::spawn(move || {
+                            let message = crate::launch::relaunch_open_apps_through_proxy(&format!("http://{ADDRESS}"))
+                                .map(|(ok, failed)| format!("Relaunched {ok} applications; {failed} failed."))
+                                .unwrap_or_else(|error| error);
+                            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+                            context.request_repaint();
+                        });
+                        confirm_relaunch_all = false;
+                    }
+                    if ui.button("Cancel").clicked() { confirm_relaunch_all = false; }
+                });
+            });
+    }
     ui.data_mut(|data| data.insert_temp(trust_confirm_id, confirm_trust));
+    ui.data_mut(|data| data.insert_temp(relaunch_all_id, confirm_relaunch_all));
 }
 
 fn request_list(
