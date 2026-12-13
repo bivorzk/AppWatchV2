@@ -1,4 +1,9 @@
-use std::{path::Path, process::Command};
+use std::{
+    net::{SocketAddr, TcpStream},
+    path::Path,
+    process::Command,
+    time::Duration,
+};
 
 use windows::Win32::System::{
     Diagnostics::ToolHelp::{
@@ -22,13 +27,25 @@ pub struct Frameworks {
     pub webview2: bool,
 }
 
-impl Frameworks {}
+fn ensure_proxy_available(proxy: &str) -> Result<(), String> {
+    let address: SocketAddr = proxy
+        .strip_prefix("http://")
+        .unwrap_or(proxy)
+        .parse()
+        .map_err(|_| "invalid proxy address".to_owned())?;
+    TcpStream::connect_timeout(&address, Duration::from_millis(500))
+        .map(|_| ())
+        .map_err(|_| {
+            "Start the AppWatch proxy before launching or relaunching an application.".to_owned()
+        })
+}
 
 pub fn launch_through_proxy(
     executable: &Path,
     arguments: &[String],
     proxy: &str,
 ) -> Result<u32, String> {
+    ensure_proxy_available(proxy)?;
     let mut command = Command::new(executable);
     if let Some(directory) = executable.parent() {
         command.current_dir(directory);
@@ -42,6 +59,8 @@ pub fn launch_through_proxy(
 }
 
 pub fn relaunch_through_proxy(pid: u32, proxy: &str) -> Result<(), String> {
+    // Check before terminating the process, so an offline proxy cannot strand it.
+    ensure_proxy_available(proxy)?;
     if pid == std::process::id() {
         return Err("AppWatch cannot relaunch itself".into());
     }
@@ -180,5 +199,15 @@ mod tests {
     fn detects_plain_executable_without_browser_runtime() {
         let path = std::env::temp_dir().join("appwatch-plain.exe");
         assert_eq!(detect_frameworks(&path), Frameworks::default());
+    }
+
+    #[test]
+    fn relaunch_does_not_stop_a_process_when_proxy_is_offline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let error =
+            relaunch_through_proxy(std::process::id(), &format!("http://{address}")).unwrap_err();
+        assert!(error.contains("Start the AppWatch proxy"));
     }
 }
