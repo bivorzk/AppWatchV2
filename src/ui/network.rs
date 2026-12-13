@@ -2,10 +2,18 @@ use eframe::egui::{self, RichText};
 
 use super::{apps, format, theme};
 use crate::{
-    inspection::{Entry, Inspection},
+    inspection::Inspection,
     network::{AppTraffic, Connection, Protocol},
     traffic::TrafficSnapshot,
 };
+
+struct RequestSummary {
+    at: i64,
+    process: String,
+    method: String,
+    url: String,
+    status: Option<u16>,
+}
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -383,14 +391,20 @@ fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
         data.get_temp::<Option<String>>(selection_id)
             .unwrap_or_default()
     });
-    let entries: Vec<Entry> = inspection
+    let entries: Vec<RequestSummary> = inspection
         .state
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .entries
         .iter()
         .filter(|entry| !entry.method.is_empty())
-        .cloned()
+        .map(|entry| RequestSummary {
+            at: entry.at,
+            process: entry.process.clone(),
+            method: entry.method.clone(),
+            url: entry.url.clone(),
+            status: entry.status,
+        })
         .collect();
     section(
         ui,
@@ -425,7 +439,10 @@ fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
                     RichText::new(format!(
                         "{} applications · {} requests",
                         apps.len(),
-                        entries.len()
+                        entries
+                            .iter()
+                            .filter(|entry| entry.process.to_lowercase().contains(&query))
+                            .count()
                     ))
                     .color(theme::MUTED),
                 );
@@ -483,7 +500,7 @@ fn request_app_list(
         });
 }
 
-fn request_details(ui: &mut egui::Ui, entries: &[Entry], process: Option<&str>) {
+fn request_details(ui: &mut egui::Ui, entries: &[RequestSummary], process: Option<&str>) {
     let Some(process) = process else {
         apps::empty(
             ui,
@@ -512,9 +529,10 @@ fn request_details(ui: &mut egui::Ui, entries: &[Entry], process: Option<&str>) 
             table(
                 ui,
                 "network_http_request_table",
-                &["Method", "URL", "Status"],
+                &["Time", "Method", "URL", "Status"],
                 |ui| {
                     for entry in matching {
+                        ui.label(format::local_time(entry.at));
                         ui.label(RichText::new(&entry.method).color(theme::ACCENT));
                         ui.label(RichText::new(&entry.url).color(theme::TEXT));
                         ui.label(
