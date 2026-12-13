@@ -13,6 +13,7 @@ use windivert::prelude::{WinDivert, WinDivertError, WinDivertFlags, WinDivertOpe
 
 use crate::{
     clock::SystemClock,
+    config::CONNECTION_INACTIVITY,
     error::{Error, Result},
     network::{Direction, FlowKey, Packet, Protocol},
     ports::{Clock, PacketSource},
@@ -24,7 +25,6 @@ const MAX_PACKET_SIZE: usize = u16::MAX as usize;
 /// QUIC long headers set both the header-form and the fixed bit.
 const QUIC_LONG_HEADER_MASK: u8 = 0b1100_0000;
 const MAX_QUIC_FLOWS: usize = 4096;
-const QUIC_FLOW_IDLE_SECONDS: i64 = 30;
 /// Keeps `sc.exe` from flashing a console window.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -141,6 +141,7 @@ fn classify_udp(payload: &[u8], source_port: u16, destination_port: u16) -> Prot
 }
 
 /// Keep observed QUIC tuples together without retaining an unbounded history.
+/// A flow first observed after its handshake remains UDP until a recognised long header appears.
 #[derive(Default)]
 struct QuicFlows {
     seen: HashMap<FlowKey, i64>,
@@ -157,12 +158,12 @@ impl QuicFlows {
         let known = self
             .seen
             .get(&key)
-            .is_some_and(|last| now >= *last && now - *last < QUIC_FLOW_IDLE_SECONDS);
+            .is_some_and(|last| now >= *last && now - *last < CONNECTION_INACTIVITY);
         if packet.flow.protocol == Protocol::Quic || known {
             packet.flow.protocol = Protocol::Quic;
             if !known && self.seen.len() >= MAX_QUIC_FLOWS {
                 self.seen
-                    .retain(|_, last| now >= *last && now - *last < QUIC_FLOW_IDLE_SECONDS);
+                    .retain(|_, last| now >= *last && now - *last < CONNECTION_INACTIVITY);
                 if self.seen.len() >= MAX_QUIC_FLOWS {
                     if let Some(oldest) = self
                         .seen
