@@ -593,13 +593,20 @@ fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
                     request_app_list(
                         &mut columns[0],
                         &apps,
+                        &entries,
                         active_process.as_deref(),
                         &mut selected_app,
                     );
                     request_details(&mut columns[1], &entries, active_process.as_deref());
                 });
             } else {
-                request_app_list(ui, &apps, active_process.as_deref(), &mut selected_app);
+                request_app_list(
+                    ui,
+                    &apps,
+                    &entries,
+                    active_process.as_deref(),
+                    &mut selected_app,
+                );
                 ui.add_space(12.0);
                 request_details(ui, &entries, active_process.as_deref());
             }
@@ -610,22 +617,35 @@ fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
 fn request_app_list(
     ui: &mut egui::Ui,
     apps: &[String],
+    entries: &[RequestSummary],
     active: Option<&str>,
     selected: &mut Option<String>,
 ) {
+    let mut counts = std::collections::HashMap::<&str, usize>::new();
+    for entry in entries {
+        *counts.entry(entry.process.as_str()).or_default() += 1;
+    }
     egui::ScrollArea::vertical()
         .id_salt("network_http_apps")
         .max_height(240.0)
         .show(ui, |ui| {
             for app in apps {
-                let count = app.as_str();
                 if ui
                     .selectable_label(active == Some(app.as_str()), RichText::new(app).strong())
-                    .on_hover_text(format!("Requests captured from {count}"))
                     .clicked()
                 {
                     *selected = Some(app.clone());
                 }
+                let count = counts.get(app.as_str()).copied().unwrap_or_default();
+                ui.label(
+                    RichText::new(format!(
+                        "{count} {}",
+                        if count == 1 { "request" } else { "requests" }
+                    ))
+                    .small()
+                    .color(theme::MUTED),
+                );
+                ui.add_space(5.0);
             }
         });
 }
