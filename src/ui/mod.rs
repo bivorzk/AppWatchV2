@@ -178,11 +178,12 @@ impl AppWatchUi {
         let now = self.clock.now();
         match self.tab {
             Tab::Apps => {
-                self.snapshot.stats = self.stats.app_stats()?;
-                self.snapshot.sessions = self.stats.sessions_since(now - STATS_WINDOW)?;
-                // Marked first so a failing query is retried on the timer, not every frame.
+                // Remember the attempted period before any fallible query so failures
+                // are retried on the refresh timer rather than on every frame.
                 self.snapshot.running = Vec::new();
                 self.snapshot.running_period = Some(self.stats_period);
+                self.snapshot.stats = self.stats.app_stats()?;
+                self.snapshot.sessions = self.stats.sessions_since(now - STATS_WINDOW)?;
                 if let Some(start) = self.stats_period.since(now) {
                     self.snapshot.running = self.stats.running_between(start, now)?;
                 }
