@@ -120,10 +120,16 @@ pub fn relaunch_application_through_proxy(name: &str, proxy: &str) -> Result<u32
         }
     }
     let _ = unsafe { windows::Win32::Foundation::CloseHandle(snapshot) };
-    let pid = matched
-        .into_iter()
-        .find(|pid| *pid != std::process::id())
-        .ok_or_else(|| format!("could not find a running process named {name}"))?;
+    matched.retain(|pid| *pid != std::process::id());
+    let pid = match matched.as_slice() {
+        [pid] => *pid,
+        [] => return Err(format!("could not find a running process named {name}")),
+        _ => {
+            return Err(format!(
+                "Several processes are named {name}; use a PID to choose one in Requests."
+            ));
+        }
+    };
     relaunch_through_proxy(pid, proxy)?;
     Ok(pid)
 }
