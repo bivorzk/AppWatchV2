@@ -11,6 +11,7 @@ use std::{
 use http_body_util::BodyExt;
 
 use crate::{
+    inspection_history::{History, Metadata},
     network::{FlowKey, Protocol},
     platform::IpHelperSocketOwners,
     ports::SocketOwners,
@@ -63,6 +64,7 @@ pub struct Entry {
 pub struct State {
     pub running: bool,
     pub message: Option<String>,
+    pub history_error: Option<String>,
     pub cert_path: Option<PathBuf>,
     pub entries: VecDeque<Entry>,
     pub ja4_baselines: HashMap<String, String>,
@@ -74,6 +76,7 @@ pub struct State {
 pub struct Inspection {
     pub state: Arc<Mutex<State>>,
     stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    history: Arc<Mutex<Option<History>>>,
 }
 
 impl Inspection {
@@ -81,6 +84,30 @@ impl Inspection {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.running {
             return;
+        }
+        if self
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            match crate::config::database_path() {
+                Ok(path) => {
+                    let state = Arc::downgrade(&self.state);
+                    let history = History::start(path, move |message| {
+                        if let Some(state) = state.upgrade() {
+                            state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .history_error = Some(message);
+                        }
+                    });
+                    *self.history.lock().unwrap_or_else(|e| e.into_inner()) = Some(history);
+                }
+                Err(error) => {
+                    state.history_error = Some(format!("Could not open request history: {error}"))
+                }
+            }
         }
         state.running = true;
         state.message = None;
@@ -100,6 +127,37 @@ impl Inspection {
     pub fn stop(&self) {
         if let Some(sender) = self.stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = sender.send(());
+        }
+    }
+
+    fn save_metadata(&self, metadata: Metadata) {
+        let history = self
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(history) = history {
+            if let Err(message) = history.record(metadata) {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .history_error = Some(message.to_owned());
+            }
+        }
+    }
+}
+
+impl From<&Entry> for Metadata {
+    fn from(entry: &Entry) -> Self {
+        Self {
+            id: entry.id,
+            at: entry.at,
+            process: entry.process.clone(),
+            method: entry.method.clone(),
+            url: entry.url.clone(),
+            status: entry.status,
+            duration_ms: entry.duration_ms,
+            fingerprint: entry.ja4.clone(),
         }
     }
 }
@@ -257,10 +315,17 @@ impl Drop for FinishGuard {
 
 fn finish(shared: &Inspection, id: u64) {
     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id) {
+    let metadata = if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id) {
         entry.duration_ms.get_or_insert_with(|| {
             u64::try_from(entry.started.elapsed().as_millis()).unwrap_or(u64::MAX)
         });
+        Some(Metadata::from(&*entry))
+    } else {
+        None
+    };
+    drop(state);
+    if let Some(metadata) = metadata {
+        shared.save_metadata(metadata);
     }
 }
 
@@ -398,7 +463,11 @@ impl HttpHandler for Handler {
             ja4,
             ja4_outlier,
         });
+        let metadata = state.entries.back().map(Metadata::from);
         drop(state);
+        if let Some(metadata) = metadata {
+            self.shared.save_metadata(metadata);
+        }
         let shared = self.shared.clone();
         let (parts, body) = req.into_parts();
         let body = body

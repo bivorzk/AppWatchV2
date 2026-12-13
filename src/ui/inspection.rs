@@ -12,11 +12,12 @@ pub fn show(
     pid: &mut String,
     message: &mut Option<String>,
 ) {
-    let (running, error, cert_path, entries) = {
+    let (running, error, history_error, cert_path, entries) = {
         let state = inspection.state.lock().unwrap_or_else(|e| e.into_inner());
         (
             state.running,
             state.message.clone(),
+            state.history_error.clone(),
             state.cert_path.clone(),
             state.entries.clone(),
         )
@@ -48,7 +49,8 @@ pub fn show(
                     if ui.button("Copy certificate path").clicked() { ui.ctx().copy_text(path.display().to_string()); }
                 });
             }
-            ui.label(RichText::new("Requests stay in memory. Common credential headers are redacted; URLs and body previews may contain sensitive data.").small().color(theme::MUTED));
+            ui.label(RichText::new("Request metadata, including URLs, is saved locally. Headers and body previews stay in memory and may contain sensitive data.").small().color(theme::MUTED));
+            if let Some(error) = &history_error { ui.colored_label(theme::DANGER, error); }
         });
         ui.add_space(12.0);
         egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE_SOFT)).corner_radius(6).inner_margin(18).show(ui, |ui| {

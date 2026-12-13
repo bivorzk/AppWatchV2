@@ -6,6 +6,7 @@ mod domain;
 mod error;
 mod health;
 mod inspection;
+mod inspection_history;
 mod launch;
 mod monitor;
 mod network;
