@@ -1,3 +1,4 @@
+use chrono::TimeZone;
 use eframe::egui::{self, RichText};
 
 use super::{format, theme};
@@ -30,10 +31,33 @@ impl Period {
                         .date_naive()
                         .and_hms_opt(0, 0, 0)
                 })
-                .map(|midnight| midnight.and_utc().timestamp()),
+                .and_then(|midnight| {
+                    // Some time zones move their clocks forward at midnight.
+                    (0..=180).find_map(|minutes| {
+                        chrono::Local
+                            .from_local_datetime(&(midnight + chrono::Duration::minutes(minutes)))
+                            .earliest()
+                    })
+                })
+                .map(|midnight| midnight.timestamp()),
             Self::Week => Some(now - 604_800),
         }
     }
+}
+
+/// A session stores only its total active time, not when idle periods occurred.
+/// Estimate the share within the selected period in proportion to overlap.
+fn active_in_period(session: &Session, start: Timestamp, end: Timestamp) -> i64 {
+    let duration = session.end.saturating_sub(session.start);
+    if duration <= 0 {
+        return 0;
+    }
+    let overlap = session
+        .end
+        .min(end)
+        .saturating_sub(session.start.max(start))
+        .max(0);
+    ((session.active_seconds.max(0) as i128 * overlap as i128) / duration as i128) as i64
 }
 
 pub fn show(
@@ -71,14 +95,14 @@ fn show_content(
     let since = period.since(now);
     let period_sessions: Vec<_> = sessions
         .iter()
-        .filter(|session| since.is_none_or(|start| session.end >= start))
+        .filter(|session| since.is_none_or(|start| session.end > start && session.start < now))
         .collect();
     let active = if since.is_none() {
         stats.iter().map(|app| app.active_seconds).sum()
     } else {
         period_sessions
             .iter()
-            .map(|session| session.active_seconds)
+            .map(|session| active_in_period(session, since.unwrap(), now))
             .sum()
     };
     let session_count = if since.is_none() {
@@ -107,7 +131,11 @@ fn show_content(
                     &mut columns[0],
                     "Active time",
                     &format::duration(active),
-                    "Foreground time, excluding idle",
+                    if since.is_some() {
+                        "Estimated at period boundaries"
+                    } else {
+                        "Foreground time, excluding idle"
+                    },
                 );
                 metric(
                     &mut columns[1],
@@ -137,7 +165,8 @@ fn show_content(
     } else {
         let mut totals = std::collections::HashMap::<&str, i64>::new();
         for session in &period_sessions {
-            *totals.entry(session.app.as_str()).or_default() += session.active_seconds;
+            *totals.entry(session.app.as_str()).or_default() +=
+                active_in_period(session, since.unwrap(), now);
         }
         totals
             .into_iter()
@@ -265,4 +294,38 @@ pub(super) fn empty(ui: &mut egui::Ui, title: &str, detail: &str) {
             ui.label(RichText::new(title).strong());
             ui.label(RichText::new(detail).color(theme::MUTED));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::AppName;
+
+    #[test]
+    fn estimates_only_the_overlapping_part_of_a_session() {
+        let session = Session {
+            app: AppName::new("app"),
+            start: 100,
+            end: 200,
+            active_seconds: 80,
+        };
+        assert_eq!(active_in_period(&session, 150, 250), 40);
+        assert_eq!(active_in_period(&session, 0, 150), 40);
+        assert_eq!(active_in_period(&session, 200, 300), 0);
+        assert_eq!(active_in_period(&session, 0, 300), 80);
+    }
+
+    #[test]
+    fn today_starts_at_local_midnight() {
+        let now = chrono::Local::now();
+        let start = Period::Today.since(now.timestamp()).unwrap();
+        let local_start = chrono::DateTime::from_timestamp(start, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        assert_eq!(local_start.date_naive(), now.date_naive());
+        assert_eq!(
+            local_start.time(),
+            chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
+        );
+    }
 }
