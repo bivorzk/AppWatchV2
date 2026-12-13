@@ -68,7 +68,6 @@ pub struct State {
     pub cert_path: Option<PathBuf>,
     pub entries: VecDeque<Entry>,
     pub ja4_baselines: HashMap<String, String>,
-    pub ja4_current: HashMap<SocketAddr, String>,
     next_id: u64,
 }
 
@@ -182,7 +181,11 @@ fn run(directory: &Path, stop: oneshot::Receiver<()>, shared: Inspection) -> Res
             .with_listener(listener)
             .with_ca(ca)
             .with_rustls_connector(aws_lc_rs::default_provider())
-            .with_http_handler(Handler { shared, id: None })
+            .with_http_handler(Handler {
+                shared,
+                id: None,
+                ja4: None,
+            })
             .with_graceful_shutdown(async {
                 let _ = stop.await;
             })
@@ -333,64 +336,13 @@ fn finish(shared: &Inspection, id: u64) {
 struct Handler {
     shared: Inspection,
     id: Option<u64>,
+    /// JA4 of this CONNECT tunnel's ClientHello; hudsucker clones the handler per tunnel.
+    ja4: Option<String>,
 }
 
-/// Builds the JA4 a_b_c shape from the ClientHello fields exposed by rustls.
-/// Hudsucker provides the parsed hello rather than the original record bytes.
-fn ja4_fingerprint(hello: &hudsucker::rustls::server::ClientHello<'_>) -> String {
-    let mut ciphers: Vec<u16> = hello
-        .cipher_suites()
-        .iter()
-        .map(|value| u16::from(*value))
-        .collect();
-    ciphers.sort_unstable();
-    let mut signatures: Vec<u16> = hello
-        .signature_schemes()
-        .iter()
-        .map(|value| u16::from(*value))
-        .collect();
-    signatures.sort_unstable();
-    let mut groups = hello
-        .named_groups()
-        .unwrap_or_default()
-        .iter()
-        .map(|value| u16::from(*value))
-        .collect::<Vec<_>>();
-    groups.sort_unstable();
-    let alpn = hello
-        .alpn()
-        .and_then(|values| values.into_iter().next())
-        .map_or("00", |value| if value == b"h2" { "h2" } else { "01" });
-    let extension_count = 2
-        + usize::from(hello.server_name().is_some())
-        + usize::from(hello.alpn().is_some())
-        + usize::from(hello.named_groups().is_some());
-    format!(
-        "t13{}{:02}{:02}{}_{}_{}",
-        if hello.server_name().is_some() {
-            'd'
-        } else {
-            'i'
-        },
-        ciphers.len().min(99),
-        extension_count.min(99),
-        alpn,
-        short_hash(&ciphers),
-        short_hash(
-            &signatures
-                .iter()
-                .chain(groups.iter())
-                .copied()
-                .collect::<Vec<_>>()
-        ),
-    )
-}
-
-fn short_hash(values: &[u16]) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    values.hash(&mut hasher);
-    format!("{:012x}", hasher.finish() & 0x000f_ffff_ffff_ffff)
+/// Discord's gateway is a long-lived compressed WebSocket; tunnel it untouched.
+fn is_discord_gateway(sni: Option<&str>) -> bool {
+    sni.is_some_and(|host| host.starts_with("gateway") && host.ends_with(".discord.gg"))
 }
 
 fn process_for_client(client: SocketAddr) -> String {
@@ -406,20 +358,21 @@ fn process_for_client(client: SocketAddr) -> String {
 }
 
 impl HttpHandler for Handler {
+    async fn on_client_hello(&mut self, ctx: &HttpContext, record: &[u8]) {
+        self.ja4 = ja4::parse_ja4(record, false).map(|result| result.to_string());
+        if let Some(ja4) = &self.ja4 {
+            let process = process_for_client(ctx.client_addr);
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.ja4_baselines.entry(process).or_insert_with(|| ja4.clone());
+        }
+    }
+
     async fn should_intercept_tls(
         &mut self,
-        ctx: &HttpContext,
+        _: &HttpContext,
         hello: hudsucker::rustls::server::ClientHello<'_>,
     ) -> bool {
-        let fingerprint = ja4_fingerprint(&hello);
-        let process = process_for_client(ctx.client_addr);
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .ja4_baselines
-            .entry(process)
-            .or_insert_with(|| fingerprint.clone());
-        state.ja4_current.insert(ctx.client_addr, fingerprint);
-        true
+        !is_discord_gateway(hello.server_name())
     }
 
     async fn handle_request(&mut self, ctx: &HttpContext, req: Request<Body>) -> RequestOrResponse {
@@ -438,7 +391,7 @@ impl HttpHandler for Handler {
         if state.entries.len() >= MAX_REQUESTS {
             state.entries.pop_front();
         }
-        let ja4 = state.ja4_current.get(&ctx.client_addr).cloned();
+        let ja4 = self.ja4.clone();
         let process = process_for_client(ctx.client_addr);
         let ja4_outlier = ja4
             .as_ref()
@@ -627,6 +580,7 @@ mod tests {
             .with_http_handler(Handler {
                 shared: shared.clone(),
                 id: None,
+                ja4: None,
             })
             .build()
             .unwrap();
@@ -718,6 +672,7 @@ mod tests {
             .with_http_handler(Handler {
                 shared: shared.clone(),
                 id: None,
+                ja4: None,
             })
             .build()
             .unwrap();
@@ -865,6 +820,7 @@ mod tests {
             .with_http_handler(Handler {
                 shared: shared.clone(),
                 id: None,
+                ja4: None,
             })
             .build()
             .unwrap();
@@ -969,6 +925,182 @@ mod tests {
             "secure hello"
         );
         ws_server.await.unwrap();
+        proxy_task.abort();
+        fs::remove_file(cert_path).unwrap();
+        fs::remove_file(dir.join("inspection-ca.bin")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_discord_gateway_hosts_bypass_interception() {
+        assert!(is_discord_gateway(Some("gateway.discord.gg")));
+        assert!(is_discord_gateway(Some("gateway-us-east1-b.discord.gg")));
+        assert!(!is_discord_gateway(Some("discord.com")));
+        assert!(!is_discord_gateway(Some("gateway.discord.gg.evil.com")));
+        assert!(!is_discord_gateway(None));
+    }
+
+    #[tokio::test]
+    async fn tunnels_get_their_own_real_ja4_and_discord_gateway_passes_through() {
+        use hudsucker::rustls::{
+            self,
+            pki_types::{CertificateDer, ServerName, pem::PemObject},
+        };
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let dir = std::env::temp_dir().join(format!("appwatch-ja4-test-{}", std::process::id()));
+        let (issuer, cert_path) = authority(&dir).unwrap();
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let generated = hudsucker::rcgen::generate_simple_self_signed(vec![
+            "localhost".to_owned(),
+            "gateway.discord.gg".to_owned(),
+        ])
+        .unwrap();
+        let upstream_cert = generated.cert.der().clone();
+        let server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![upstream_cert.clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        let roots = |der: CertificateDer<'static>| {
+            let mut store = rustls::RootCertStore::empty();
+            store.add(der).unwrap();
+            store
+        };
+        let client = |store, alpn: &[&[u8]]| {
+            let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(store)
+                .with_no_client_auth();
+            config.alpn_protocols = alpn.iter().map(|value| value.to_vec()).collect();
+            Arc::new(config)
+        };
+        let upstream = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(
+                Arc::unwrap_or_clone(client(roots(upstream_cert.clone()), &[])),
+            )
+            .https_or_http()
+            .enable_http1()
+            .build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = listener.local_addr().unwrap();
+        let shared = Inspection::default();
+        let proxy = Proxy::builder()
+            .with_listener(listener)
+            .with_ca(RcgenAuthority::new(issuer, 8, aws_lc_rs::default_provider()))
+            .with_http_connector(upstream)
+            .with_http_handler(Handler {
+                shared: shared.clone(),
+                id: None,
+                ja4: None,
+            })
+            .build()
+            .unwrap();
+        let proxy_task = tokio::spawn(proxy.start());
+
+        let tls_server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_port = tls_server.local_addr().unwrap().port();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let server_task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = tls_server.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let mut socket = acceptor.accept(socket).await.unwrap();
+                    let _ = socket.read(&mut [0; 4096]).await.unwrap();
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                        .await
+                        .unwrap();
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        // Tunnels through the proxy; returns the JA4 of the hello this config sends.
+        let get = |sni: &'static str, config: Arc<rustls::ClientConfig>, path: &'static str| async move {
+            let mut hello = Vec::new();
+            rustls::ClientConnection::new(config.clone(), ServerName::try_from(sni).unwrap())
+                .unwrap()
+                .write_tls(&mut hello)
+                .unwrap();
+            let expected = ja4::parse_ja4(&hello, false).unwrap().to_string();
+            let mut socket = tokio::net::TcpStream::connect(proxy_address).await.unwrap();
+            socket
+                .write_all(format!("CONNECT localhost:{tls_port} HTTP/1.1\r\nHost: localhost:{tls_port}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(socket.read_u8().await.unwrap());
+            }
+            let mut tls = TlsConnector::from(config)
+                .connect(ServerName::try_from(sni).unwrap(), socket)
+                .await
+                .unwrap();
+            tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost:{tls_port}\r\nConnection: close\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            let _ = tls.read_to_end(&mut response).await;
+            assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+            expected
+        };
+        let proxy_roots = || {
+            roots(CertificateDer::from_pem_slice(&fs::read(&cert_path).unwrap()).unwrap())
+        };
+        let plain = get("localhost", client(proxy_roots(), &[]), "/plain-hello").await;
+        let alpn = get("localhost", client(proxy_roots(), &[b"http/1.1"]), "/alpn-hello").await;
+        assert!(plain.starts_with("t13d") && alpn.starts_with("t13d") && alpn.contains("h1"));
+        assert_ne!(plain, alpn);
+        wait_for_duration(&shared, "/alpn-hello").await;
+        wait_for_duration(&shared, "/plain-hello").await;
+
+        // Plain HTTP shares no TLS tunnel, so it must not inherit any fingerprint.
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_address = http.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = http.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 1024]).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .await
+                .unwrap();
+        });
+        let mut socket = tokio::net::TcpStream::connect(proxy_address).await.unwrap();
+        socket
+            .write_all(format!("GET http://{http_address}/http-only HTTP/1.1\r\nHost: {http_address}\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        socket.read_to_end(&mut Vec::new()).await.unwrap();
+        wait_for_duration(&shared, "/http-only").await;
+
+        let ja4_of = |needle: &str| {
+            let state = shared.state.lock().unwrap();
+            state
+                .entries
+                .iter()
+                .find(|entry| entry.url.contains(needle))
+                .unwrap()
+                .ja4
+                .clone()
+        };
+        assert_eq!(ja4_of("/plain-hello"), Some(plain));
+        assert_eq!(ja4_of("/alpn-hello"), Some(alpn));
+        assert_eq!(ja4_of("/http-only"), None);
+
+        // Discord gateway SNI: the client verifies the upstream cert itself, not the proxy CA.
+        let before = shared.state.lock().unwrap().entries.len();
+        get("gateway.discord.gg", client(roots(upstream_cert), &[]), "/gateway").await;
+        assert_eq!(shared.state.lock().unwrap().entries.len(), before);
+
+        server_task.abort();
         proxy_task.abort();
         fs::remove_file(cert_path).unwrap();
         fs::remove_file(dir.join("inspection-ca.bin")).unwrap();
