@@ -21,7 +21,7 @@ pub fn show(
         .show(ui, |ui| {
             ui.label(RichText::new("Network activity").size(28.0).strong());
             ui.label(
-                RichText::new("A calm view of which applications are using the network.")
+                RichText::new("Live traffic, recent flows and saved totals on this device.")
                     .color(theme::MUTED),
             );
             ui.add_space(18.0);
@@ -50,7 +50,7 @@ pub fn show(
             if let Some(message) = action_message.as_deref() {
                 ui.label(RichText::new(message).color(theme::ACCENT));
             }
-            http_activity(ui, inspection, search, selected_app);
+            http_activity(ui, inspection, search);
             saved_traffic(ui, history);
         });
 }
@@ -116,7 +116,7 @@ fn application_workspace(
         .show(ui, |ui| {
             ui.set_min_height(360.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Open applications").strong());
+                ui.label(RichText::new("Observed applications").strong());
                 ui.add(
                     egui::TextEdit::singleline(search)
                         .hint_text("Search by name")
@@ -153,7 +153,11 @@ fn app_rail(
         .max_height(280.0)
         .show(ui, |ui| {
             if rows.is_empty() {
-                apps::empty(ui, "No matching applications", "Try a different name.");
+                apps::empty(
+                    ui,
+                    "No matching applications",
+                    "Wait for traffic or try a different name.",
+                );
                 return;
             }
             for row in rows {
@@ -229,7 +233,7 @@ fn app_detail(ui: &mut egui::Ui, live: &TrafficSnapshot, selected: Option<&str>)
         );
         metric(
             &mut columns[2],
-            "Total",
+            "Since launch",
             &format::bytes(row.sent + row.received),
         );
     });
@@ -252,6 +256,39 @@ fn app_detail(ui: &mut egui::Ui, live: &TrafficSnapshot, selected: Option<&str>)
             "This application has no recently observed flows.",
         );
     } else {
+        ui.label(RichText::new("Recently observed flows; the list is limited to the latest 200 across all applications.").small().color(theme::MUTED));
+        let filter_id = egui::Id::new("network_connection_filter");
+        let mut filter = ui.data_mut(|data| data.get_temp::<String>(filter_id).unwrap_or_default());
+        ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Filter addresses or protocol"));
+        ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
+        let query = filter.trim().to_lowercase();
+        let connections: Vec<_> = connections
+            .into_iter()
+            .filter(|connection| {
+                connection
+                    .flow
+                    .protocol
+                    .label()
+                    .to_lowercase()
+                    .contains(&query)
+                    || connection
+                        .flow
+                        .local
+                        .to_string()
+                        .to_lowercase()
+                        .contains(&query)
+                    || connection
+                        .flow
+                        .remote
+                        .to_string()
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .collect();
+        if connections.is_empty() {
+            apps::empty(ui, "No matching flows", "Try another address or protocol.");
+            return;
+        }
         egui::ScrollArea::vertical()
             .id_salt("selected_app_connections")
             .max_height(190.0)
@@ -259,7 +296,13 @@ fn app_detail(ui: &mut egui::Ui, live: &TrafficSnapshot, selected: Option<&str>)
                 table(
                     ui,
                     "selected_app_connections_table",
-                    &["Type", "Remote address", "Sent", "Received"],
+                    &[
+                        "Protocol",
+                        "Local address",
+                        "Remote address",
+                        "Sent",
+                        "Received",
+                    ],
                     |ui| {
                         for connection in connections {
                             ui.label(
@@ -269,7 +312,15 @@ fn app_detail(ui: &mut egui::Ui, live: &TrafficSnapshot, selected: Option<&str>)
                                 ))
                                 .color(theme::ACCENT),
                             );
-                            ui.label(connection.flow.remote.to_string());
+                            ui.label(connection.flow.local.to_string());
+                            let remote = connection.flow.remote.to_string();
+                            let response = ui.label(&remote);
+                            response.context_menu(|ui| {
+                                if ui.button("Copy address").clicked() {
+                                    ui.ctx().copy_text(remote.clone());
+                                    ui.close();
+                                }
+                            });
                             ui.label(format::bytes(connection.sent));
                             ui.label(format::bytes(connection.received));
                             ui.end_row();
@@ -318,20 +369,20 @@ fn protocol_summary(ui: &mut egui::Ui, connections: &[&Connection]) {
 
 fn connection_kind(protocol: &Protocol, remote_port: u16) -> &'static str {
     match (protocol, remote_port) {
-        (Protocol::Tcp, 80) | (Protocol::Tcp, 8080) => "HTTP / TCP",
-        (Protocol::Tcp, 443) => "HTTPS / TCP",
+        (Protocol::Tcp, 80) | (Protocol::Tcp, 8080) => "TCP :80 / :8080",
+        (Protocol::Tcp, 443) => "TCP :443",
         (Protocol::Tcp, _) => "TCP",
         (Protocol::Udp, _) => "UDP",
         (Protocol::Quic, _) => "QUIC",
     }
 }
 
-fn http_activity(
-    ui: &mut egui::Ui,
-    inspection: &Inspection,
-    search: &str,
-    selected_app: &mut Option<String>,
-) {
+fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
+    let selection_id = egui::Id::new("network_http_selected_app");
+    let mut selected_app = ui.data_mut(|data| {
+        data.get_temp::<Option<String>>(selection_id)
+            .unwrap_or_default()
+    });
     let entries: Vec<Entry> = inspection
         .state
         .lock()
@@ -396,16 +447,17 @@ fn http_activity(
                         &mut columns[0],
                         &apps,
                         active_process.as_deref(),
-                        selected_app,
+                        &mut selected_app,
                     );
                     request_details(&mut columns[1], &entries, active_process.as_deref());
                 });
             } else {
-                request_app_list(ui, &apps, active_process.as_deref(), selected_app);
+                request_app_list(ui, &apps, active_process.as_deref(), &mut selected_app);
                 ui.add_space(12.0);
                 request_details(ui, &entries, active_process.as_deref());
             }
         });
+    ui.data_mut(|data| data.insert_temp(selection_id, selected_app));
 }
 
 fn request_app_list(
