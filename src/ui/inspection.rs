@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use eframe::egui::{self, RichText};
 
 use super::{apps, format, theme};
@@ -12,6 +14,16 @@ pub fn show(
     pid: &mut String,
     message: &mut Option<String>,
 ) {
+    let trust_confirm_id = egui::Id::new("inspection_trust_confirm");
+    let trust_result_id = egui::Id::new("inspection_trust_result");
+    let mut confirm_trust = ui.data_mut(|data| data.get_temp::<bool>(trust_confirm_id).unwrap_or(false));
+    let trust_result = ui.data_mut(|data| {
+        data.get_temp::<Arc<Mutex<Option<String>>>>(trust_result_id).unwrap_or_else(|| {
+            let result = Arc::new(Mutex::new(None));
+            data.insert_temp(trust_result_id, result.clone());
+            result
+        })
+    });
     let (running, error, history_error, cert_path, entries) = {
         let state = inspection.state.lock().unwrap_or_else(|e| e.into_inner());
         (
@@ -43,12 +55,14 @@ pub fn show(
             ui.add_space(8.0);
             ui.label(format!("Proxy address: {ADDRESS}"));
             ui.label(RichText::new("Configure an app to use this HTTP proxy. For HTTPS, trust the certificate in that app or Windows.").color(theme::MUTED));
-            if let Some(path) = cert_path {
+            if let Some(path) = &cert_path {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("CA certificate: {}", path.display()));
                     if ui.button("Copy certificate path").clicked() { ui.ctx().copy_text(path.display().to_string()); }
+                    if ui.button("Trust HTTPS certificate…").clicked() { confirm_trust = true; }
                 });
             }
+            if let Some(result) = trust_result.lock().unwrap_or_else(|e| e.into_inner()).as_deref() { ui.label(result); }
             ui.label(RichText::new("Request metadata, including URLs, is saved locally. Headers and body previews stay in memory and may contain sensitive data.").small().color(theme::MUTED));
             if let Some(error) = &history_error { ui.colored_label(theme::DANGER, error); }
         });
@@ -105,6 +119,29 @@ pub fn show(
         }
 
     });
+    if confirm_trust {
+        egui::Window::new("Trust AppWatch certificate?")
+            .collapsible(false).resizable(false).show(ui.ctx(), |ui| {
+                ui.label("This adds the AppWatch certificate to your Windows user account’s trusted roots. It permits HTTPS interception on this device. Trust it only on a device you control; remove it from the Windows certificate store when finished.");
+                ui.horizontal(|ui| {
+                    if ui.button("Trust certificate").clicked() {
+                        if let Some(path) = cert_path.clone() {
+                            let result = trust_result.clone();
+                            let context = ui.ctx().clone();
+                            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some("Installing certificate…".into());
+                            std::thread::spawn(move || {
+                                let message = crate::trust::trust_user_root(&path).map(|()| "Certificate trusted for this Windows user.".to_owned()).unwrap_or_else(|error| error);
+                                *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+                                context.request_repaint();
+                            });
+                        }
+                        confirm_trust = false;
+                    }
+                    if ui.button("Cancel").clicked() { confirm_trust = false; }
+                });
+            });
+    }
+    ui.data_mut(|data| data.insert_temp(trust_confirm_id, confirm_trust));
 }
 
 fn request_list(

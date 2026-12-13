@@ -16,6 +16,7 @@ mod storage;
 mod tracker;
 mod traffic;
 mod traffic_monitor;
+mod trust;
 mod ui;
 mod units;
 
