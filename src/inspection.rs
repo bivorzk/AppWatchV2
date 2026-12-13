@@ -49,6 +49,7 @@ pub struct Entry {
     pub response_headers: Vec<(String, String)>,
     pub status: Option<u16>,
     pub websocket: bool,
+    pub tls: bool,
     pub body: Vec<u8>,
     pub body_truncated: bool,
     pub response_body: Vec<u8>,
@@ -185,6 +186,7 @@ fn run(directory: &Path, stop: oneshot::Receiver<()>, shared: Inspection) -> Res
                 shared,
                 id: None,
                 ja4: None,
+                tls: false,
             })
             .with_graceful_shutdown(async {
                 let _ = stop.await;
@@ -338,6 +340,7 @@ struct Handler {
     id: Option<u64>,
     /// JA4 of this CONNECT tunnel's ClientHello; hudsucker clones the handler per tunnel.
     ja4: Option<String>,
+    tls: bool,
 }
 
 /// Discord's gateway is a long-lived compressed WebSocket; tunnel it untouched.
@@ -359,6 +362,7 @@ fn process_for_client(client: SocketAddr) -> String {
 
 impl HttpHandler for Handler {
     async fn on_client_hello(&mut self, ctx: &HttpContext, record: &[u8]) {
+        self.tls = true;
         self.ja4 = ja4::parse_ja4(record, false).map(|result| result.to_string());
         if let Some(ja4) = &self.ja4 {
             let process = process_for_client(ctx.client_addr);
@@ -407,6 +411,7 @@ impl HttpHandler for Handler {
             response_headers: Vec::new(),
             status: None,
             websocket,
+            tls: self.tls,
             body: Vec::new(),
             body_truncated: false,
             response_body: Vec::new(),
@@ -581,6 +586,7 @@ mod tests {
                 shared: shared.clone(),
                 id: None,
                 ja4: None,
+                tls: false,
             })
             .build()
             .unwrap();
@@ -673,6 +679,7 @@ mod tests {
                 shared: shared.clone(),
                 id: None,
                 ja4: None,
+                tls: false,
             })
             .build()
             .unwrap();
@@ -821,6 +828,7 @@ mod tests {
                 shared: shared.clone(),
                 id: None,
                 ja4: None,
+                tls: false,
             })
             .build()
             .unwrap();
@@ -999,6 +1007,7 @@ mod tests {
                 shared: shared.clone(),
                 id: None,
                 ja4: None,
+                tls: false,
             })
             .build()
             .unwrap();
