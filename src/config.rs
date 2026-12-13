@@ -39,6 +39,13 @@ pub const MAX_TIMELINE_LANES: usize = 8;
 
 /// `%LOCALAPPDATA%\AppWatch\appwatch.db`, creating the folder if needed.
 pub fn database_path() -> std::io::Result<PathBuf> {
+    // Debug builds can use a separate database for safe UI and integration checks.
+    #[cfg(debug_assertions)]
+    if let Some(directory) = std::env::var_os("APPWATCH_DEBUG_DATA_DIR") {
+        let directory = PathBuf::from(directory);
+        std::fs::create_dir_all(&directory)?;
+        return Ok(directory.join(DATABASE_FILE_NAME));
+    }
     let directory = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(DATA_DIR_NAME);
