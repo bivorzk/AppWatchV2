@@ -12,7 +12,7 @@ use crate::{
     units::Timestamp,
 };
 
-const UNATTRIBUTED: &str = "(unknown)";
+pub(crate) const UNATTRIBUTED: &str = "(unknown)";
 
 fn unattributed() -> AppName {
     AppName::new(UNATTRIBUTED)

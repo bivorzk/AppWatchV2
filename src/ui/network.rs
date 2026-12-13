@@ -2,9 +2,10 @@ use eframe::egui::{self, RichText};
 
 use super::{apps, format, theme};
 use crate::{
+    config::{CONNECTION_INACTIVITY, MAX_LISTED_CONNECTIONS},
     inspection::Inspection,
     network::{AppTraffic, Connection, Protocol},
-    traffic::TrafficSnapshot,
+    traffic::{TrafficSnapshot, UNATTRIBUTED},
 };
 
 struct RequestSummary {
@@ -29,8 +30,11 @@ pub fn show(
         .show(ui, |ui| {
             ui.label(RichText::new("Network activity").size(28.0).strong());
             ui.label(
-                RichText::new("Live traffic, recent flows and saved totals on this device.")
-                    .color(theme::MUTED),
+                RichText::new(
+                    "Observed from packets on this device and grouped by the application that owns each connection. \
+                     Saved totals come from the local database.",
+                )
+                .color(theme::MUTED),
             );
             ui.add_space(18.0);
             if let Some(error) = &live.error {
@@ -47,16 +51,27 @@ pub fn show(
                         );
                         ui.label(error);
                         ui.label(
-                            RichText::new("Saved traffic remains available below.")
-                                .color(theme::MUTED),
+                            RichText::new(
+                                "Live figures are unavailable until capture works. \
+                                 Saved traffic remains available below.",
+                            )
+                            .color(theme::MUTED),
                         );
                     });
                 ui.add_space(12.0);
             }
             totals(ui, live);
             application_workspace(ui, live, search, selected_app, action_message);
+            let mut dismiss = false;
             if let Some(message) = action_message.as_deref() {
-                ui.label(RichText::new(message).color(theme::ACCENT));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(message).color(theme::ACCENT));
+                    dismiss = ui.small_button("Dismiss").clicked();
+                });
+            }
+            if dismiss {
+                *action_message = None;
             }
             http_activity(ui, inspection, search);
             saved_traffic(ui, history);
@@ -67,6 +82,9 @@ fn totals(ui: &mut egui::Ui, live: &TrafficSnapshot) {
     let upload: i64 = live.apps.iter().map(|row| row.upload_rate).sum();
     let download: i64 = live.apps.iter().map(|row| row.download_rate).sum();
     let connections: usize = live.apps.iter().map(|row| row.connections).sum();
+    // A dash, not zero: zero would claim the network is idle when nothing is being captured.
+    let unavailable = live.error.is_some();
+    let show = |value: String| if unavailable { "—".to_owned() } else { value };
     egui::Frame::new()
         .fill(theme::PANEL)
         .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
@@ -78,15 +96,31 @@ fn totals(ui: &mut egui::Ui, live: &TrafficSnapshot) {
                 metric(
                     &mut columns[0],
                     "Upload",
-                    &format!("{}/s", format::bytes(upload)),
+                    &show(format!("{}/s", format::bytes(upload))),
                 );
                 metric(
                     &mut columns[1],
                     "Download",
-                    &format!("{}/s", format::bytes(download)),
+                    &show(format!("{}/s", format::bytes(download))),
                 );
-                metric(&mut columns[2], "Active flows", &connections.to_string());
+                metric(
+                    &mut columns[2],
+                    "Active flows",
+                    &show(connections.to_string()),
+                );
             });
+            ui.add_space(4.0);
+            let note = if unavailable {
+                "Live capture is not running, so no rates are shown.".to_owned()
+            } else if live.apps.is_empty() {
+                "No traffic observed yet. Figures appear once packets are captured.".to_owned()
+            } else {
+                format!(
+                    "Totals across all applications. Rates are averaged between updates; \
+                     a flow is a connection seen in the last {CONNECTION_INACTIVITY} s."
+                )
+            };
+            ui.label(RichText::new(note).small().color(theme::MUTED));
         });
 }
 
@@ -100,7 +134,7 @@ fn application_workspace(
     section(
         ui,
         "Applications",
-        "Search and select an application. The list stays alphabetic while rates update.",
+        "Search and select an application; right-click one for actions. The list stays alphabetic while rates update.",
     );
     let query = search.trim().to_lowercase();
     let mut filtered: Vec<_> = live
@@ -123,36 +157,62 @@ fn application_workspace(
         .inner_margin(14)
         .show(ui, |ui| {
             ui.set_min_height(360.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Observed applications").strong());
                 ui.add(
                     egui::TextEdit::singleline(search)
                         .hint_text("Search by name")
                         .desired_width(240.0),
                 );
+                if !query.is_empty() && ui.small_button("Clear").clicked() {
+                    search.clear();
+                }
                 ui.label(
-                    RichText::new(format!("{} matched", filtered.len()))
-                        .small()
-                        .color(theme::MUTED),
+                    RichText::new(if query.is_empty() {
+                        format!("{} applications", live.apps.len())
+                    } else {
+                        format!("{} of {} match", filtered.len(), live.apps.len())
+                    })
+                    .small()
+                    .color(theme::MUTED),
                 );
             });
             ui.add_space(12.0);
+            let empty = RailEmpty {
+                total: live.apps.len(),
+                unavailable: live.error.is_some(),
+                query: &query,
+            };
             if ui.available_width() >= 900.0 {
                 ui.columns(2, |columns| {
-                    app_rail(&mut columns[0], &filtered, selected_app, action_message);
+                    app_rail(
+                        &mut columns[0],
+                        &filtered,
+                        &empty,
+                        selected_app,
+                        action_message,
+                    );
                     app_detail(&mut columns[1], live, selected_for_detail.as_deref());
                 });
             } else {
-                app_rail(ui, &filtered, selected_app, action_message);
+                app_rail(ui, &filtered, &empty, selected_app, action_message);
                 ui.add_space(14.0);
                 app_detail(ui, live, selected_for_detail.as_deref());
             }
         });
 }
 
+/// Why the application list may be empty, so each cause gets its own message.
+struct RailEmpty<'a> {
+    total: usize,
+    unavailable: bool,
+    query: &'a str,
+}
+
 fn app_rail(
     ui: &mut egui::Ui,
     rows: &[&crate::traffic::AppTrafficRow],
+    empty: &RailEmpty,
     selected: &mut Option<String>,
     action_message: &mut Option<String>,
 ) {
@@ -161,11 +221,25 @@ fn app_rail(
         .max_height(280.0)
         .show(ui, |ui| {
             if rows.is_empty() {
-                apps::empty(
-                    ui,
-                    "No matching applications",
-                    "Wait for traffic or try a different name.",
-                );
+                if empty.total > 0 {
+                    apps::empty(
+                        ui,
+                        &format!("No applications match “{}”", empty.query),
+                        "Try another name, or clear the search.",
+                    );
+                } else if empty.unavailable {
+                    apps::empty(
+                        ui,
+                        "No live data",
+                        "Live capture is unavailable. Saved traffic is shown below.",
+                    );
+                } else {
+                    apps::empty(
+                        ui,
+                        "No traffic observed yet",
+                        "Applications appear here once their packets are captured.",
+                    );
+                }
                 return;
             }
             for row in rows {
@@ -176,26 +250,31 @@ fn app_rail(
                     *selected = Some(row.app.as_str().to_owned());
                 }
                 let process = row.app.as_str().to_owned();
-                response.context_menu(|ui| {
-                    if ui.button("Relaunch through proxy").clicked() {
-                        *action_message = Some(
-                            match crate::launch::relaunch_application_through_proxy(
-                                &process,
-                                &format!("http://{}", crate::inspection::ADDRESS),
-                            ) {
-                                Ok(pid) => {
-                                    format!("Relaunched {process} (PID {pid}) through the proxy.")
-                                }
-                                Err(error) => error,
-                            },
-                        );
-                        ui.close();
-                    }
-                    if ui.button("Copy process name").clicked() {
-                        ui.ctx().copy_text(process.clone());
-                        ui.close();
-                    }
-                });
+                if process == UNATTRIBUTED {
+                    response
+                        .on_hover_text("Traffic that could not be matched to a running process");
+                } else {
+                    response.context_menu(|ui| {
+                        if ui.button("Relaunch through proxy").clicked() {
+                            *action_message = Some(
+                                match crate::launch::relaunch_application_through_proxy(
+                                    &process,
+                                    &format!("http://{}", crate::inspection::ADDRESS),
+                                ) {
+                                    Ok(pid) => format!(
+                                        "Relaunched {process} (PID {pid}) through the proxy."
+                                    ),
+                                    Err(error) => error,
+                                },
+                            );
+                            ui.close();
+                        }
+                        if ui.button("Copy process name").clicked() {
+                            ui.ctx().copy_text(process.clone());
+                            ui.close();
+                        }
+                    });
+                }
                 ui.label(
                     RichText::new(format!(
                         "↑ {}/s   ↓ {}/s   ·   {} flows",
@@ -227,6 +306,13 @@ fn app_detail(ui: &mut egui::Ui, live: &TrafficSnapshot, selected: Option<&str>)
         ui.label(RichText::new(name).size(20.0).strong().color(theme::ACCENT));
         ui.label(RichText::new(format!("{} active flows", row.connections)).color(theme::MUTED));
     });
+    if name == UNATTRIBUTED {
+        ui.label(
+            RichText::new("Packets that could not be matched to a process.")
+                .small()
+                .color(theme::MUTED),
+        );
+    }
     ui.add_space(7.0);
     ui.columns(3, |columns| {
         metric(
@@ -241,7 +327,7 @@ fn app_detail(ui: &mut egui::Ui, live: &TrafficSnapshot, selected: Option<&str>)
         );
         metric(
             &mut columns[2],
-            "Since launch",
+            "Total since AppWatch started",
             &format::bytes(row.sent + row.received),
         );
     });
@@ -252,22 +338,53 @@ fn app_detail(ui: &mut egui::Ui, live: &TrafficSnapshot, selected: Option<&str>)
             connection
                 .app
                 .as_ref()
-                .is_some_and(|app| app.as_str() == name)
+                .map_or(name == UNATTRIBUTED, |app| app.as_str() == name)
         })
         .collect();
     protocol_summary(ui, &connections);
     ui.add_space(6.0);
     if connections.is_empty() {
-        apps::empty(
-            ui,
-            "No active connections",
-            "This application has no recently observed flows.",
-        );
+        if row.connections > 0 {
+            apps::empty(
+                ui,
+                "Flows not listed",
+                &format!(
+                    "{} active flows exist, but only the latest {MAX_LISTED_CONNECTIONS} across all applications are listed.",
+                    row.connections
+                ),
+            );
+        } else {
+            apps::empty(
+                ui,
+                "No active flows",
+                &format!(
+                    "No flows seen in the last {CONNECTION_INACTIVITY} s. The totals above still count earlier traffic."
+                ),
+            );
+        }
     } else {
-        ui.label(RichText::new("Recently observed flows; the list is limited to the latest 200 across all applications.").small().color(theme::MUTED));
-        let filter_id = egui::Id::new("network_connection_filter");
+        let note = if connections.len() < row.connections {
+            format!(
+                "Showing {} of {} active flows: only the latest {MAX_LISTED_CONNECTIONS} across all applications are listed, \
+                 so protocol totals cover listed flows only.",
+                connections.len(),
+                row.connections
+            )
+        } else {
+            "Observed bytes per flow, newest first.".to_owned()
+        };
+        ui.label(RichText::new(note).small().color(theme::MUTED));
+        // Per application, so a filter typed for one app never silently hides another's flows.
+        let filter_id = egui::Id::new(("network_connection_filter", name));
         let mut filter = ui.data_mut(|data| data.get_temp::<String>(filter_id).unwrap_or_default());
-        ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Filter addresses or protocol"));
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut filter).hint_text("Filter addresses or protocol"),
+            );
+            if !filter.is_empty() && ui.small_button("Clear").clicked() {
+                filter.clear();
+            }
+        });
         ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
         let query = filter.trim().to_lowercase();
         let connections: Vec<_> = connections
@@ -294,7 +411,11 @@ fn app_detail(ui: &mut egui::Ui, live: &TrafficSnapshot, selected: Option<&str>)
             })
             .collect();
         if connections.is_empty() {
-            apps::empty(ui, "No matching flows", "Try another address or protocol.");
+            apps::empty(
+                ui,
+                &format!("No flows match “{}”", filter.trim()),
+                "Try another address or protocol, or clear the filter.",
+            );
             return;
         }
         egui::ScrollArea::vertical()
@@ -381,7 +502,7 @@ fn connection_kind(protocol: &Protocol, remote_port: u16) -> &'static str {
         (Protocol::Tcp, 443) => "TCP :443",
         (Protocol::Tcp, _) => "TCP",
         (Protocol::Udp, _) => "UDP",
-        (Protocol::Quic, _) => "QUIC",
+        (Protocol::Quic, _) => "QUIC (likely)",
     }
 }
 
@@ -422,7 +543,7 @@ fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
                 apps::empty(
                     ui,
                     "No HTTP requests captured",
-                    "Start the proxy and route an application through it to see requests here.",
+                    "Only traffic sent through the local proxy appears here. Right-click an application above to relaunch it through the proxy.",
                 );
                 return;
             }
@@ -434,6 +555,17 @@ fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
                 .collect();
             apps.sort();
             apps.dedup();
+            if apps.is_empty() {
+                apps::empty(
+                    ui,
+                    &format!("No requests from applications matching “{}”", search.trim()),
+                    &format!(
+                        "{} captured requests are hidden by the application search above.",
+                        entries.len()
+                    ),
+                );
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
@@ -520,7 +652,13 @@ fn request_details(ui: &mut egui::Ui, entries: &[RequestSummary], process: Optio
             .strong()
             .color(theme::ACCENT),
     );
-    ui.label(RichText::new(format!("{} captured requests", matching.len())).color(theme::MUTED));
+    ui.label(
+        RichText::new(format!(
+            "{} captured requests, newest first",
+            matching.len()
+        ))
+        .color(theme::MUTED),
+    );
     ui.add_space(6.0);
     egui::ScrollArea::vertical()
         .id_salt("network_http_requests")
@@ -535,11 +673,15 @@ fn request_details(ui: &mut egui::Ui, entries: &[RequestSummary], process: Optio
                         ui.label(format::local_time(entry.at));
                         ui.label(RichText::new(&entry.method).color(theme::ACCENT));
                         ui.label(RichText::new(&entry.url).color(theme::TEXT));
-                        ui.label(
-                            entry
-                                .status
-                                .map_or_else(|| "Pending".to_owned(), |status| status.to_string()),
-                        );
+                        match entry.status {
+                            Some(status) if status >= 400 => {
+                                ui.label(RichText::new(status.to_string()).color(theme::DANGER))
+                            }
+                            Some(status) => ui.label(status.to_string()),
+                            None => ui
+                                .label(RichText::new("Pending").color(theme::MUTED))
+                                .on_hover_text("No response recorded yet"),
+                        };
                         ui.end_row();
                     }
                 },
@@ -548,7 +690,11 @@ fn request_details(ui: &mut egui::Ui, entries: &[RequestSummary], process: Optio
 }
 
 fn saved_traffic(ui: &mut egui::Ui, history: &[AppTraffic]) {
-    section(ui, "Saved traffic", "All-time totals written periodically.");
+    section(
+        ui,
+        "Saved traffic",
+        "All-time totals from the local database. Live traffic is saved periodically, so the newest bytes may not appear yet.",
+    );
     if history.is_empty() {
         apps::empty(
             ui,
