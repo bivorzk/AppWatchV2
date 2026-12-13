@@ -5,7 +5,7 @@ use std::{
     process::Command,
     sync::mpsc::{self, Receiver, RecvTimeoutError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use etherparse::{InternetSlice, SlicedPacket, TransportSlice};
@@ -144,26 +144,30 @@ fn classify_udp(payload: &[u8], source_port: u16, destination_port: u16) -> Prot
 /// A flow first observed after its handshake remains UDP until a recognised long header appears.
 #[derive(Default)]
 struct QuicFlows {
-    seen: HashMap<FlowKey, i64>,
+    seen: HashMap<FlowKey, Instant>,
 }
 
 impl QuicFlows {
     fn classify(&mut self, packet: &mut Packet) {
+        self.classify_at(packet, Instant::now());
+    }
+
+    fn classify_at(&mut self, packet: &mut Packet, now: Instant) {
         if packet.flow.protocol == Protocol::Tcp {
             return;
         }
         let mut key = packet.flow;
         key.protocol = Protocol::Udp;
-        let now = packet.at;
+        let timeout = Duration::from_secs(CONNECTION_INACTIVITY as u64);
         let known = self
             .seen
             .get(&key)
-            .is_some_and(|last| now >= *last && now - *last < CONNECTION_INACTIVITY);
+            .is_some_and(|last| now.saturating_duration_since(*last) < timeout);
         if packet.flow.protocol == Protocol::Quic || known {
             packet.flow.protocol = Protocol::Quic;
             if !known && self.seen.len() >= MAX_QUIC_FLOWS {
                 self.seen
-                    .retain(|_, last| now >= *last && now - *last < CONNECTION_INACTIVITY);
+                    .retain(|_, last| now.saturating_duration_since(*last) < timeout);
                 if self.seen.len() >= MAX_QUIC_FLOWS {
                     if let Some(oldest) = self
                         .seen
@@ -246,16 +250,17 @@ mod tests {
             &[0x40, 0]
         );
         let mut flows = QuicFlows::default();
+        let at = Instant::now();
         let mut first = parse_packet(&long, true).unwrap();
         first.at = 100;
-        flows.classify(&mut first);
+        flows.classify_at(&mut first, at);
         let mut next = parse_packet(&short, false).unwrap();
-        next.at = 101;
-        flows.classify(&mut next);
+        next.at = 99; // A wall-clock correction must not reset classification.
+        flows.classify_at(&mut next, at + Duration::from_secs(1));
         assert_eq!(first.flow, next.flow);
         let mut expired = parse_packet(&short, false).unwrap();
         expired.at = 131;
-        flows.classify(&mut expired);
+        flows.classify_at(&mut expired, at + Duration::from_secs(31));
         assert_eq!(expired.flow.protocol, Protocol::Udp);
     }
 }
