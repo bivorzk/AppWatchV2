@@ -15,10 +15,11 @@ use crate::{
         BOOT_EVENTS_REFRESH, BOOT_HISTORY_WINDOW, STATS_WINDOW, TIMELINE_WINDOW,
         TRAFFIC_HISTORY_REFRESH, UI_REFRESH,
     },
-    domain::{AppCrash, AppStats, BootEvent, Session},
+    domain::{AppCrash, AppName, AppStats, BootEvent, Session},
     error::Result,
     network::AppTraffic,
     ports::{AppCrashSource, BootEventSource, Clock, StatsRepository, TrafficView, WindowControl},
+    units::Seconds,
 };
 
 pub use theme::apply as apply_theme;
@@ -65,6 +66,9 @@ impl Tab {
 struct Snapshot {
     stats: Vec<AppStats>,
     sessions: Vec<Session>,
+    /// Window-open time within the selected Apps period, and the period it was loaded for.
+    running: Vec<(AppName, Seconds)>,
+    running_period: Option<apps::Period>,
     boot_events: Vec<BootEvent>,
     app_crashes: Vec<AppCrash>,
     system_loaded: bool,
@@ -147,6 +151,10 @@ impl AppWatchUi {
     }
 
     fn refresh_if_due(&mut self) {
+        // Picking another period must not wait for the next timer tick.
+        if self.tab == Tab::Apps && self.snapshot.running_period != Some(self.stats_period) {
+            self.last_refresh = None;
+        }
         if self
             .last_refresh
             .is_some_and(|at| at.elapsed() < UI_REFRESH)
@@ -172,6 +180,12 @@ impl AppWatchUi {
             Tab::Apps => {
                 self.snapshot.stats = self.stats.app_stats()?;
                 self.snapshot.sessions = self.stats.sessions_since(now - STATS_WINDOW)?;
+                // Marked first so a failing query is retried on the timer, not every frame.
+                self.snapshot.running = Vec::new();
+                self.snapshot.running_period = Some(self.stats_period);
+                if let Some(start) = self.stats_period.since(now) {
+                    self.snapshot.running = self.stats.running_between(start, now)?;
+                }
             }
             Tab::Timeline => {
                 self.snapshot.sessions = self.stats.sessions_since(now - TIMELINE_WINDOW)?
@@ -264,6 +278,7 @@ impl AppWatchUi {
                 ui,
                 &self.snapshot.stats,
                 &self.snapshot.sessions,
+                &self.snapshot.running,
                 &mut self.search,
                 self.clock.now(),
                 &mut self.stats_period,

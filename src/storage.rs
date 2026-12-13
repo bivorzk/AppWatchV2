@@ -8,7 +8,7 @@ use crate::{
     network::AppTraffic,
     ports::{RunRepository, SessionRepository, StatsRepository, TrafficRepository},
     traffic::TrafficDelta,
-    units::Timestamp,
+    units::{Seconds, Timestamp},
 };
 
 /// Wait this long for another connection's write lock before failing.
@@ -170,6 +170,17 @@ impl StatsRepository for SqliteStore {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    fn running_between(&self, start: Timestamp, end: Timestamp) -> Result<Vec<(AppName, Seconds)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT app, SUM(MIN(end_ts, ?2) - MAX(start_ts, ?1)) FROM runs
+             WHERE end_ts > ?1 AND start_ts < ?2 GROUP BY app",
+        )?;
+        let rows = statement.query_map([start, end], |row| {
+            Ok((AppName::new(row.get::<_, String>(0)?), row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +209,16 @@ mod tests {
         );
         assert_eq!((stats[1].app.as_str(), stats[1].running_seconds, stats[1].last_used), ("tray", 10, 20));
         assert_eq!(store.sessions_since(300).unwrap().len(), 1);
+        // "game" ran 0..1000, "tray" 10..20: clip to 500..2000 and 15..18.
+        assert_eq!(
+            store.running_between(500, 2_000).unwrap(),
+            [(app.clone(), 500)]
+        );
+        let mut tray = store.running_between(15, 18).unwrap();
+        tray.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        assert_eq!(tray, [(app.clone(), 3), (AppName::new("tray"), 3)]);
+        assert!(store.running_between(1_000, 2_000).unwrap().is_empty());
+
 
         let delta = |sent, received| TrafficDelta {
             app: app.clone(),

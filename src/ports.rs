@@ -6,7 +6,7 @@ use crate::{
     error::Result,
     network::{AppTraffic, FlowKey, Packet},
     traffic::{TrafficDelta, TrafficSnapshot},
-    units::Timestamp,
+    units::{Seconds, Timestamp},
 };
 
 pub trait ForegroundProbe {
@@ -60,6 +60,8 @@ pub trait StatsRepository {
     /// Per-app totals, most used first.
     fn app_stats(&self) -> Result<Vec<AppStats>>;
     fn sessions_since(&self, since: Timestamp) -> Result<Vec<Session>>;
+    /// Window-open seconds per app, clipped to `start..end`; apps with none are left out.
+    fn running_between(&self, start: Timestamp, end: Timestamp) -> Result<Vec<(AppName, Seconds)>>;
 }
 
 pub trait BootEventSource {
