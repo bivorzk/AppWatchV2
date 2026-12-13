@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
+    time::Instant,
 };
 
 use http_body_util::BodyExt;
@@ -44,10 +45,16 @@ pub struct Entry {
     pub process: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    pub response_headers: Vec<(String, String)>,
     pub status: Option<u16>,
     pub websocket: bool,
     pub body: Vec<u8>,
     pub body_truncated: bool,
+    pub response_body: Vec<u8>,
+    pub response_body_truncated: bool,
+    /// Request start until the response body finished (or the exchange failed).
+    pub duration_ms: Option<u64>,
+    started: Instant,
     pub ja4: Option<String>,
     pub ja4_outlier: bool,
 }
@@ -200,6 +207,63 @@ fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>, Error> {
     }
 }
 
+/// Copies headers for display, redacting credentials and bounding size.
+fn capture_headers(map: &hudsucker::hyper::header::HeaderMap) -> Vec<(String, String)> {
+    map.iter()
+        .take(100)
+        .map(|(name, value)| {
+            let value = if matches!(
+                name.as_str(),
+                "authorization"
+                    | "proxy-authorization"
+                    | "cookie"
+                    | "set-cookie"
+                    | "x-api-key"
+                    | "x-auth-token"
+                    | "x-csrf-token"
+            ) {
+                "[redacted]".to_owned()
+            } else {
+                value
+                    .to_str()
+                    .unwrap_or("[binary]")
+                    .chars()
+                    .take(512)
+                    .collect()
+            };
+            (name.to_string(), value)
+        })
+        .collect()
+}
+
+/// Appends a body chunk up to `MAX_BODY_BYTES`, flagging anything dropped.
+fn capture_chunk(body: &mut Vec<u8>, truncated: &mut bool, data: &[u8]) {
+    let remaining = MAX_BODY_BYTES.saturating_sub(body.len());
+    body.extend_from_slice(&data[..data.len().min(remaining)]);
+    *truncated |= data.len() > remaining;
+}
+
+/// Dropped with the response body, so the duration covers streaming and aborts.
+struct FinishGuard {
+    shared: Inspection,
+    id: u64,
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        finish(&self.shared, self.id);
+    }
+}
+
+fn finish(shared: &Inspection, id: u64) {
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id) {
+        entry.duration_ms.get_or_insert_with(|| {
+            u64::try_from(entry.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+    }
+}
+
 #[derive(Clone)]
 struct Handler {
     shared: Inspection,
@@ -305,27 +369,7 @@ impl HttpHandler for Handler {
         state.next_id += 1;
         let id = state.next_id;
         self.id = Some(id);
-        let headers = req
-            .headers()
-            .iter()
-            .take(100)
-            .map(|(name, value)| {
-                let value = if matches!(
-                    name.as_str(),
-                    "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
-                ) {
-                    "[redacted]".to_owned()
-                } else {
-                    value
-                        .to_str()
-                        .unwrap_or("[binary]")
-                        .chars()
-                        .take(512)
-                        .collect()
-                };
-                (name.to_string(), value)
-            })
-            .collect();
+        let headers = capture_headers(req.headers());
         if state.entries.len() >= MAX_REQUESTS {
             state.entries.pop_front();
         }
@@ -342,10 +386,15 @@ impl HttpHandler for Handler {
             process,
             url: req.uri().to_string().chars().take(2048).collect(),
             headers,
+            response_headers: Vec::new(),
             status: None,
             websocket,
             body: Vec::new(),
             body_truncated: false,
+            response_body: Vec::new(),
+            response_body_truncated: false,
+            duration_ms: None,
+            started: Instant::now(),
             ja4,
             ja4_outlier,
         });
@@ -357,11 +406,7 @@ impl HttpHandler for Handler {
                 if let Some(data) = frame.data_ref() {
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id) {
-                        let remaining = MAX_BODY_BYTES.saturating_sub(entry.body.len());
-                        entry
-                            .body
-                            .extend_from_slice(&data[..data.len().min(remaining)]);
-                        entry.body_truncated |= data.len() > remaining;
+                        capture_chunk(&mut entry.body, &mut entry.body_truncated, data);
                     }
                 }
                 frame
@@ -375,13 +420,13 @@ impl HttpHandler for Handler {
         _: &HttpContext,
         _: hudsucker::hyper_util::client::legacy::Error,
     ) -> Response<Body> {
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = state
-            .entries
-            .iter_mut()
-            .find(|entry| Some(entry.id) == self.id)
-        {
-            entry.status = Some(502);
+        if let Some(id) = self.id {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id) {
+                entry.status = Some(502);
+            }
+            drop(state);
+            finish(&self.shared, id);
         }
         let mut response = Response::new(Body::from("Proxy could not reach the upstream server"));
         *response.status_mut() = hudsucker::hyper::StatusCode::BAD_GATEWAY;
@@ -393,15 +438,37 @@ impl HttpHandler for Handler {
         _: &HttpContext,
         response: Response<Body>,
     ) -> Response<Body> {
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = state
-            .entries
-            .iter_mut()
-            .find(|entry| Some(entry.id) == self.id)
+        let Some(id) = self.id else { return response };
+        let (parts, body) = response.into_parts();
         {
-            entry.status = Some(response.status().as_u16());
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id) {
+                entry.status = Some(parts.status.as_u16());
+                entry.response_headers = capture_headers(&parts.headers);
+            }
         }
-        response
+        let shared = self.shared.clone();
+        let guard = FinishGuard {
+            shared: shared.clone(),
+            id,
+        };
+        let body = body
+            .map_frame(move |frame| {
+                let _ = &guard; // owned by the body so it drops when streaming ends
+                if let Some(data) = frame.data_ref() {
+                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id) {
+                        capture_chunk(
+                            &mut entry.response_body,
+                            &mut entry.response_body_truncated,
+                            data,
+                        );
+                    }
+                }
+                frame
+            })
+            .boxed();
+        Response::from_parts(parts, Body::from(body))
     }
 }
 
@@ -424,6 +491,145 @@ mod tests {
         authority(&dir).unwrap();
         assert_eq!(fs::read(&cert_path).unwrap(), first);
         fs::remove_file(cert_path).unwrap();
+        fs::remove_file(dir.join("inspection-ca.bin")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    async fn wait_for_duration(shared: &Inspection, url: &str) {
+        for _ in 0..100 {
+            let done = shared
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|entry| entry.url.contains(url) && entry.duration_ms.is_some());
+            if done {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("duration was never recorded for {url}");
+    }
+
+    #[test]
+    fn captured_headers_redact_credentials() {
+        use hudsucker::hyper::header::{HeaderMap, HeaderValue};
+        let mut map = HeaderMap::new();
+        for name in ["authorization", "cookie", "set-cookie", "x-api-key"] {
+            map.insert(name, HeaderValue::from_static("secret"));
+        }
+        map.insert("content-type", HeaderValue::from_static("text/plain"));
+        let headers = capture_headers(&map);
+        assert_eq!(headers.len(), 5);
+        for (name, value) in headers {
+            assert_eq!(value == "[redacted]", name != "content-type", "{name}");
+        }
+    }
+
+    #[test]
+    fn chunk_capture_stops_at_the_limit_and_flags_truncation() {
+        let (mut body, mut truncated) = (Vec::new(), false);
+        capture_chunk(&mut body, &mut truncated, &vec![1; MAX_BODY_BYTES - 1]);
+        assert!(!truncated);
+        capture_chunk(&mut body, &mut truncated, &[2, 3]);
+        assert_eq!(body.len(), MAX_BODY_BYTES);
+        assert_eq!(body.last(), Some(&2));
+        assert!(truncated);
+        capture_chunk(&mut body, &mut truncated, &[4]);
+        assert_eq!(body.len(), MAX_BODY_BYTES);
+    }
+
+    #[tokio::test]
+    async fn streamed_response_is_forwarded_live_while_capture_is_bounded() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("appwatch-stream-test-{}", std::process::id()));
+        let (issuer, cert) = authority(&dir).unwrap();
+        let shared = Inspection::default();
+        let proxy = Proxy::builder()
+            .with_listener(listener)
+            .with_ca(RcgenAuthority::new(
+                issuer,
+                8,
+                aws_lc_rs::default_provider(),
+            ))
+            .with_rustls_connector(aws_lc_rs::default_provider())
+            .with_http_handler(Handler {
+                shared: shared.clone(),
+                id: None,
+            })
+            .build()
+            .unwrap();
+        let proxy_task = tokio::spawn(proxy.start());
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_address = server.local_addr().unwrap();
+        let (seen, seen_receiver) = oneshot::channel::<()>();
+        let upstream = tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let first = vec![b'Z'; MAX_BODY_BYTES + 100];
+            socket
+                .write_all(format!("{:x}\r\n", first.len()).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&first).await.unwrap();
+            socket.write_all(b"\r\n").await.unwrap();
+            // Only continues once the client holds the first chunk: a buffering proxy deadlocks here.
+            seen_receiver.await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            socket.write_all(b"4\r\ntail\r\n0\r\n\r\n").await.unwrap();
+        });
+
+        let mut client = tokio::net::TcpStream::connect(proxy_address).await.unwrap();
+        client
+            .write_all(format!("GET http://{server_address}/stream HTTP/1.1\r\nHost: {server_address}\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let mut chunk = [0; 8192];
+        let early = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while response.iter().filter(|byte| **byte == b'Z').count() < MAX_BODY_BYTES + 100 {
+                let size = client.read(&mut chunk).await.unwrap();
+                assert!(size > 0, "proxy closed before streaming the first chunk");
+                response.extend_from_slice(&chunk[..size]);
+            }
+        })
+        .await;
+        assert!(
+            early.is_ok(),
+            "first chunk was not streamed before the response finished"
+        );
+        assert!(!response.ends_with(b"tail\r\n0\r\n\r\n"));
+        seen.send(()).unwrap();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(response.windows(4).any(|window| window == b"tail"));
+        upstream.await.unwrap();
+        wait_for_duration(&shared, "/stream").await;
+
+        let state = shared.state.lock().unwrap();
+        let entry = state
+            .entries
+            .iter()
+            .find(|entry| entry.url.contains("/stream"))
+            .unwrap();
+        assert_eq!(entry.response_body.len(), MAX_BODY_BYTES);
+        assert!(entry.response_body_truncated);
+        assert!(
+            entry.duration_ms.unwrap() >= 50,
+            "duration must include body streaming"
+        );
+        drop(state);
+        proxy_task.abort();
+        fs::remove_file(cert).unwrap();
         fs::remove_file(dir.join("inspection-ca.bin")).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -460,7 +666,7 @@ mod tests {
                 request.extend_from_slice(&chunk[..size]);
             }
             socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: session=secret\r\nX-Reply: yes\r\nConnection: close\r\n\r\nOK")
                 .await
                 .unwrap();
         });
@@ -470,6 +676,7 @@ mod tests {
         client.read_to_end(&mut response).await.unwrap();
         assert!(String::from_utf8_lossy(&response).contains("200 OK"));
         http_task.await.unwrap();
+        wait_for_duration(&shared, "/hello").await;
         let state = shared.state.lock().unwrap();
         let entry = state
             .entries
@@ -478,6 +685,21 @@ mod tests {
             .unwrap();
         assert_eq!(entry.status, Some(200));
         assert_eq!(entry.body, b"hello=world");
+        assert_eq!(entry.response_body, b"OK");
+        assert!(!entry.response_body_truncated);
+        assert!(entry.duration_ms.is_some());
+        assert!(
+            entry
+                .response_headers
+                .iter()
+                .any(|(name, value)| name == "x-reply" && value == "yes")
+        );
+        assert!(
+            entry
+                .response_headers
+                .iter()
+                .any(|(name, value)| name == "set-cookie" && value == "[redacted]")
+        );
         assert!(
             entry
                 .headers

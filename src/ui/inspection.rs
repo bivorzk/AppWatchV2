@@ -52,6 +52,7 @@ pub fn show(
         });
         ui.add_space(12.0);
         egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE_SOFT)).corner_radius(6).inner_margin(18).show(ui, |ui| {
+            let confirm_id = egui::Id::new("inspection_relaunch_confirm");
             ui.label(RichText::new("Launch through proxy").size(19.0).strong());
             ui.label(RichText::new("The proxy must be running. Browser runtimes receive their native proxy flags automatically.").color(theme::MUTED));
             ui.add_space(8.0);
@@ -69,12 +70,22 @@ pub fn show(
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(pid).hint_text("PID to relaunch").desired_width(150.0));
                 if ui.button("Relaunch").clicked() {
-                    *message = Some(match pid.trim().parse::<u32>() {
-                        Ok(value) => crate::launch::relaunch_through_proxy(value, &format!("http://{ADDRESS}")).map(|()| format!("Relaunched PID {value} through the proxy.")).unwrap_or_else(|error| error),
-                        Err(_) => "Enter a numeric process ID.".to_owned(),
-                    });
+                    match pid.trim().parse::<u32>() {
+                        Ok(value) => { ui.data_mut(|data| data.insert_temp(confirm_id, value)); }
+                        Err(_) => *message = Some("Enter a numeric process ID.".to_owned()),
+                    }
                 }
             });
+            if let Some(value) = ui.data(|data| data.get_temp::<u32>(confirm_id)) {
+                ui.colored_label(theme::WARNING, format!("Relaunching PID {value} force-closes it and starts it again through the proxy without its original arguments. Unsaved work in that process is lost."));
+                ui.horizontal(|ui| {
+                    if ui.button("Force close and relaunch").clicked() {
+                        ui.data_mut(|data| data.remove::<u32>(confirm_id));
+                        *message = Some(crate::launch::relaunch_through_proxy(value, &format!("http://{ADDRESS}")).map(|()| format!("Relaunched PID {value} through the proxy.")).unwrap_or_else(|error| error));
+                    }
+                    if ui.button("Cancel").clicked() { ui.data_mut(|data| data.remove::<u32>(confirm_id)); }
+                });
+            }
             if let Some(message) = message.as_deref() { ui.label(RichText::new(message).color(theme::ACCENT)); }
         });
         if let Some(error) = error {
@@ -121,7 +132,7 @@ fn request_list(
                     .striped(true)
                     .spacing([20.0, 8.0])
                     .show(ui, |ui| {
-                        for label in ["Time", "Process", "Method", "Status", "JA4", "URL"] {
+                        for label in ["Time", "Process", "Method", "Status", "Duration", "JA4", "URL"] {
                             ui.label(RichText::new(label).small().color(theme::MUTED));
                         }
                         ui.end_row();
@@ -139,6 +150,7 @@ fn request_list(
                                 },
                                 |status| status.to_string(),
                             ));
+                            ui.label(duration_label(entry.duration_ms));
                             ui.label(RichText::new(entry.ja4.as_deref().unwrap_or("—")).color(
                                 if entry.ja4_outlier {
                                     theme::WARNING
@@ -182,42 +194,19 @@ fn request_details(
                 }),
             );
         }
+        ui.label(RichText::new(format!(
+            "Status: {}  ·  Duration: {}",
+            entry.status.map_or_else(|| "Pending".to_owned(), |status| status.to_string()),
+            duration_label(entry.duration_ms),
+        )).color(theme::MUTED));
         ui.add_space(8.0);
-        if entry.headers.is_empty() {
-            ui.label("No headers recorded.");
-        }
-        egui::ScrollArea::horizontal()
-            .id_salt("inspection_headers_scroll")
-            .show(ui, |ui| {
-                egui::Grid::new("inspection_headers")
-                    .striped(true)
-                    .spacing([24.0, 8.0])
-                    .show(ui, |ui| {
-                        for (name, value) in &entry.headers {
-                            ui.label(RichText::new(name).color(theme::ACCENT));
-                            ui.label(value);
-                            ui.end_row();
-                        }
-                    });
-            });
+        headers_grid(ui, "inspection_headers", &entry.headers);
+        body_preview(ui, "Request body preview", "inspection_body", &entry.body, entry.body_truncated);
         ui.add_space(16.0);
-        ui.label(RichText::new("Request body preview").size(19.0).strong());
-        ui.label(
-            RichText::new("Up to 16 KiB, shown as text. Binary data may not be readable.")
-                .color(theme::MUTED),
-        );
-        if entry.body.is_empty() {
-            ui.label("No body captured.");
-        } else {
-            egui::ScrollArea::horizontal()
-                .id_salt("inspection_body_scroll")
-                .show(ui, |ui| {
-                    ui.monospace(String::from_utf8_lossy(&entry.body));
-                });
-            if entry.body_truncated {
-                ui.label(RichText::new("Body preview truncated.").color(theme::MUTED));
-            }
-        }
+        ui.label(RichText::new("Response headers").size(19.0).strong());
+        ui.add_space(8.0);
+        headers_grid(ui, "inspection_response_headers", &entry.response_headers);
+        body_preview(ui, "Response body preview", "inspection_response_body", &entry.response_body, entry.response_body_truncated);
     } else {
         ui.add_space(22.0);
         apps::empty(
@@ -225,5 +214,61 @@ fn request_details(
             "Select a request",
             "Select a request to view its headers and body.",
         );
+    }
+}
+
+fn headers_grid(ui: &mut egui::Ui, id: &str, headers: &[(String, String)]) {
+    if headers.is_empty() {
+        ui.label("No headers recorded.");
+    }
+    egui::ScrollArea::horizontal()
+        .id_salt((id, "scroll"))
+        .show(ui, |ui| {
+            egui::Grid::new(id).striped(true).spacing([24.0, 8.0]).show(ui, |ui| {
+                for (name, value) in headers {
+                    ui.label(RichText::new(name).color(theme::ACCENT));
+                    ui.label(value);
+                    ui.end_row();
+                }
+            });
+        });
+}
+
+fn body_preview(ui: &mut egui::Ui, title: &str, id: &str, body: &[u8], truncated: bool) {
+    ui.add_space(16.0);
+    ui.label(RichText::new(title).size(19.0).strong());
+    ui.label(
+        RichText::new("Up to 16 KiB, shown as text. Binary or compressed data may not be readable.")
+            .color(theme::MUTED),
+    );
+    if body.is_empty() {
+        ui.label("No body captured.");
+        return;
+    }
+    egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
+        ui.monospace(String::from_utf8_lossy(body));
+    });
+    if truncated {
+        ui.label(RichText::new("Body preview truncated.").color(theme::MUTED));
+    }
+}
+
+fn duration_label(milliseconds: Option<u64>) -> String {
+    match milliseconds {
+        None => "—".to_owned(),
+        Some(ms) if ms < 1000 => format!("{ms} ms"),
+        Some(ms) => format!("{:.2} s", ms as f64 / 1000.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::duration_label;
+
+    #[test]
+    fn duration_is_pending_milliseconds_or_seconds() {
+        assert_eq!(duration_label(None), "—");
+        assert_eq!(duration_label(Some(999)), "999 ms");
+        assert_eq!(duration_label(Some(1500)), "1.50 s");
     }
 }
