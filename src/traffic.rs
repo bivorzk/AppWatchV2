@@ -55,10 +55,54 @@ struct AppTotals {
     download_rate: Bytes,
 }
 
+/// Most (protocol, bucket) groups of unowned bytes a flow remembers for later reassignment.
+/// Bytes beyond this cap remain unattributed.
+const MAX_PENDING_BUCKETS: usize = 8;
+
 struct TrackedConnection {
     connection: Connection,
     owner_lookups: u32,
     last_owner_lookup: Option<Timestamp>,
+    /// Bytes counted as "(unknown)" so far, aggregated so they can move to the owner once found.
+    pending: HashMap<(Protocol, Timestamp), (Bytes, Bytes)>,
+}
+
+/// Moves already-counted "(unknown)" bytes to `app` in live totals and the unsaved queue.
+/// The queue is signed: if the unknown part was already flushed, the net delta is a correction.
+fn reassign(
+    totals: &mut HashMap<AppName, AppTotals>,
+    unsaved: &mut HashMap<(AppName, Protocol, Timestamp), (Bytes, Bytes)>,
+    app: &AppName,
+    (protocol, bucket): (Protocol, Timestamp),
+    (sent, received): (Bytes, Bytes),
+) {
+    let unknown = unattributed();
+    if let Some(old) = totals.get_mut(&unknown) {
+        old.sent -= sent;
+        old.received -= received;
+        // Clamp so the next rate is never negative.
+        old.sent_at_tick = old.sent_at_tick.min(old.sent);
+        old.received_at_tick = old.received_at_tick.min(old.received);
+        if (old.sent, old.received) == (0, 0) {
+            totals.remove(&unknown);
+        }
+    }
+    // Rate-neutral for the owner: moved bytes are not a fresh burst.
+    let new = totals.entry(app.clone()).or_default();
+    new.sent += sent;
+    new.received += received;
+    new.sent_at_tick += sent;
+    new.received_at_tick += received;
+
+    for (key_app, sign) in [(unknown, -1), (app.clone(), 1)] {
+        let key = (key_app, protocol, bucket);
+        let entry = unsaved.entry(key.clone()).or_default();
+        entry.0 += sign * sent;
+        entry.1 += sign * received;
+        if *entry == (0, 0) {
+            unsaved.remove(&key);
+        }
+    }
 }
 
 /// Attributes packets to apps and keeps live totals, rates and open connections.
@@ -72,48 +116,80 @@ pub struct TrafficTracker {
 
 impl TrafficTracker {
     pub fn process(&mut self, packet: &Packet, owners: &dyn SocketOwners) {
-        // QUIC is UDP, so detection may upgrade an already observed flow.
+        // QUIC is carried over UDP: its detection may arrive after earlier UDP packets.
+        // Key by transport so recognising QUIC upgrades the existing flow.
         let mut transport_key = packet.flow;
         if transport_key.protocol == Protocol::Quic {
             transport_key.protocol = Protocol::Udp;
         }
-        let tracked = self.connections.entry(transport_key).or_insert_with(|| TrackedConnection {
-            connection: Connection { app: None, flow: packet.flow, sent: 0, received: 0, last_seen: packet.at },
-            owner_lookups: 0,
-            last_owner_lookup: None,
-        });
+        let tracked = self
+            .connections
+            .entry(transport_key)
+            .or_insert_with(|| TrackedConnection {
+                connection: Connection {
+                    app: None,
+                    flow: packet.flow,
+                    sent: 0,
+                    received: 0,
+                    last_seen: packet.at,
+                },
+                owner_lookups: 0,
+                last_owner_lookup: None,
+                pending: HashMap::new(),
+            });
         if packet.flow.protocol == Protocol::Quic {
             tracked.connection.flow.protocol = Protocol::Quic;
         }
         // Packet bursts must not exhaust retries against the same cached socket table.
-        if tracked.connection.app.is_none() && tracked.owner_lookups < MAX_OWNER_LOOKUPS
-            && tracked.last_owner_lookup.is_none_or(|last| packet.at > last) {
+        if tracked.connection.app.is_none()
+            && tracked.owner_lookups < MAX_OWNER_LOOKUPS
+            && tracked
+                .last_owner_lookup
+                .is_none_or(|last| packet.at > last)
+        {
             tracked.owner_lookups += 1;
             tracked.last_owner_lookup = Some(packet.at);
             tracked.connection.app = owners.owner(&packet.flow);
+        }
+
+        // The owner may have just resolved: hand earlier "(unknown)" bytes over to it.
+        if let Some(owner) = &tracked.connection.app {
+            for (key, bytes) in tracked.pending.drain() {
+                reassign(&mut self.totals, &mut self.unsaved, owner, key, bytes);
+            }
         }
 
         let (sent, received) = match packet.direction {
             Direction::Outbound => (packet.size, 0),
             Direction::Inbound => (0, packet.size),
         };
+        let bucket = packet.at - packet.at.rem_euclid(TRAFFIC_BUCKET);
         let connection = &mut tracked.connection;
         connection.last_seen = packet.at;
         connection.sent += sent;
         connection.received += received;
+        if connection.app.is_none() {
+            let key = (packet.flow.protocol, bucket);
+            if tracked.pending.contains_key(&key) || tracked.pending.len() < MAX_PENDING_BUCKETS {
+                let pending = tracked.pending.entry(key).or_default();
+                pending.0 += sent;
+                pending.1 += received;
+            }
+        }
         let app = connection.app.clone().unwrap_or_else(unattributed);
 
         let totals = self.totals.entry(app.clone()).or_default();
         totals.sent += sent;
         totals.received += received;
 
-        let bucket = packet.at - packet.at.rem_euclid(TRAFFIC_BUCKET);
-        let unsaved = self.unsaved.entry((app, packet.flow.protocol, bucket)).or_default();
+        let unsaved = self
+            .unsaved
+            .entry((app, packet.flow.protocol, bucket))
+            .or_default();
         unsaved.0 += sent;
         unsaved.1 += received;
-
         if packet.ends_flow {
-            self.connections.remove(&packet.flow);
+            self.connections.remove(&transport_key);
         }
     }
 
@@ -294,6 +370,90 @@ mod tests {
             "browser"
         );
     }
+    /// Resolves to "browser" on the second lookup and later.
+    struct SecondLookup(Cell<u32>);
+    impl SocketOwners for SecondLookup {
+        fn owner(&self, _: &FlowKey) -> Option<AppName> {
+            self.0.set(self.0.get() + 1);
+            (self.0.get() >= 2).then(|| AppName::new("browser"))
+        }
+    }
+
+    fn deltas(tracker: &mut TrafficTracker) -> Vec<(String, Bytes, Bytes)> {
+        let mut deltas: Vec<_> = tracker
+            .drain_unsaved()
+            .into_iter()
+            .map(|d| (d.app.as_str().to_owned(), d.sent, d.received))
+            .collect();
+        deltas.sort();
+        deltas
+    }
+
+    #[test]
+    fn owner_found_before_flush_moves_unknown_bytes_without_leftovers() {
+        let (mut tracker, owners) = (TrafficTracker::default(), SecondLookup(Cell::new(0)));
+        tracker.process(&packet(100, Direction::Outbound, 10), &owners);
+        tracker.process(&packet(101, Direction::Inbound, 20), &owners);
+
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.apps.len(), 1, "no empty (unknown) row remains");
+        assert_eq!(
+            (
+                snapshot.apps[0].app.as_str(),
+                snapshot.apps[0].sent,
+                snapshot.apps[0].received
+            ),
+            ("browser", 10, 20)
+        );
+        assert_eq!(deltas(&mut tracker), [("browser".into(), 10, 20)]);
+    }
+
+    #[test]
+    fn owner_found_after_flush_emits_a_signed_correction() {
+        let (mut tracker, owners) = (TrafficTracker::default(), SecondLookup(Cell::new(0)));
+        tracker.process(&packet(100, Direction::Outbound, 10), &owners);
+        assert_eq!(deltas(&mut tracker), [(UNATTRIBUTED.into(), 10, 0)]);
+
+        tracker.process(&packet(101, Direction::Inbound, 20), &owners);
+        // Added to what is already stored, this leaves everything under the owner.
+        assert_eq!(
+            deltas(&mut tracker),
+            [(UNATTRIBUTED.into(), -10, 0), ("browser".into(), 10, 20)]
+        );
+    }
+
+    #[test]
+    fn reassignment_never_produces_negative_or_spurious_rates() {
+        let (mut tracker, owners) = (TrafficTracker::default(), SecondLookup(Cell::new(0)));
+        tracker.tick(100);
+        tracker.process(&packet(100, Direction::Outbound, 1000), &owners);
+        tracker.tick(101);
+        assert_eq!(tracker.snapshot().apps[0].upload_rate, 1000);
+
+        tracker.process(&packet(101, Direction::Outbound, 10), &owners);
+        tracker.tick(102);
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.apps.len(), 1);
+        assert_eq!(snapshot.apps[0].app.as_str(), "browser");
+        assert_eq!(
+            snapshot.apps[0].upload_rate, 10,
+            "moved bytes are not a new burst"
+        );
+    }
+
+    #[test]
+    fn unowned_bytes_remembered_for_reassignment_are_bounded() {
+        let (mut tracker, owners) = (TrafficTracker::default(), owner(None));
+        for minute in 0..(MAX_PENDING_BUCKETS as i64 * 3) {
+            tracker.process(
+                &packet(minute * TRAFFIC_BUCKET, Direction::Outbound, 1),
+                &owners,
+            );
+        }
+        let tracked = tracker.connections.values().next().unwrap();
+        assert_eq!(tracked.pending.len(), MAX_PENDING_BUCKETS);
+    }
+
     #[test]
     fn late_quic_detection_upgrades_the_existing_udp_flow() {
         let mut tracker = TrafficTracker::default();
