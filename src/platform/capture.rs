@@ -127,7 +127,7 @@ fn classify_udp(payload: &[u8], source_port: u16, destination_port: u16) -> Prot
                     && payload.len() >= source_length_offset + 1 + usize::from(*source_len)
             })
     });
-    if (source_port == 443 || destination_port == 443)
+    if ([443, 853, 8443].contains(&source_port) || [443, 853, 8443].contains(&destination_port))
         && payload
             .first()
             .is_some_and(|first| first & QUIC_LONG_HEADER_MASK == QUIC_LONG_HEADER_MASK)
@@ -231,6 +231,8 @@ mod tests {
             Protocol::Udp
         );
         assert_eq!(classify_udp(&[0xc0], 50000, 443), Protocol::Udp);
+        assert_eq!(classify_udp(&[0xc0, 0, 0, 0, 1, 0, 0], 50000, 853), Protocol::Quic);
+        assert_eq!(classify_udp(&[0xc0, 0, 0, 0, 1, 0, 0], 50000, 8443), Protocol::Quic);
     }
 
     #[test]
