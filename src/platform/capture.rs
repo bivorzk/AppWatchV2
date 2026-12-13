@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::windows::process::CommandExt,
     process::Command,
@@ -22,6 +23,8 @@ const CAPTURE_PRIORITY: i16 = 0;
 const MAX_PACKET_SIZE: usize = u16::MAX as usize;
 /// QUIC long headers set both the header-form and the fixed bit.
 const QUIC_LONG_HEADER_MASK: u8 = 0b1100_0000;
+const MAX_QUIC_FLOWS: usize = 4096;
+const QUIC_FLOW_IDLE_SECONDS: i64 = 30;
 /// Keeps `sc.exe` from flashing a console window.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -49,6 +52,7 @@ impl WinDivertCapture {
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let mut buffer = vec![0_u8; MAX_PACKET_SIZE];
+            let mut quic_flows = QuicFlows::default();
             loop {
                 let packet = match handle.recv(Some(&mut buffer)) {
                     Ok(packet) => packet,
@@ -58,10 +62,9 @@ impl WinDivertCapture {
                     }
                 };
                 let outbound = packet.address.outbound();
-                if let Some(packet) = parse_packet(packet.data.as_ref(), outbound)
-                    && sender.send(packet).is_err()
-                {
-                    break;
+                if let Some(mut packet) = parse_packet(packet.data.as_ref(), outbound) {
+                    quic_flows.classify(&mut packet);
+                    if sender.send(packet).is_err() { break; }
                 }
             }
         });
@@ -90,7 +93,7 @@ fn parse_packet(data: &[u8], outbound: bool) -> Option<Packet> {
             (header.source_port(), header.destination_port(), Protocol::Tcp, header.fin() || header.rst())
         }
         TransportSlice::Udp(header) => {
-            (header.source_port(), header.destination_port(), classify_udp(packet.payload), false)
+            (header.source_port(), header.destination_port(), classify_udp(packet.payload, header.source_port(), header.destination_port()), false)
         }
         _ => return None,
     };
@@ -110,10 +113,69 @@ fn parse_packet(data: &[u8], outbound: bool) -> Option<Packet> {
     })
 }
 
-fn classify_udp(payload: &[u8]) -> Protocol {
-    match payload.first() {
-        Some(first) if first & QUIC_LONG_HEADER_MASK == QUIC_LONG_HEADER_MASK => Protocol::Quic,
-        _ => Protocol::Udp,
+fn classify_udp(payload: &[u8], source_port: u16, destination_port: u16) -> Protocol {
+    // This is a conservative hint, not proof: short headers are encrypted and
+    // arbitrary UDP payloads can resemble a long header.
+    let supported_version = payload
+        .get(1..5)
+        .is_some_and(|version| version == [0, 0, 0, 1] || version == [0x6b, 0x33, 0x43, 0xcf]);
+    let plausible_id = payload.get(5).is_some_and(|destination_len| {
+        let source_length_offset = 6 + usize::from(*destination_len);
+        *destination_len <= 20
+            && payload.get(source_length_offset).is_some_and(|source_len| {
+                *source_len <= 20
+                    && payload.len() >= source_length_offset + 1 + usize::from(*source_len)
+            })
+    });
+    if (source_port == 443 || destination_port == 443)
+        && payload
+            .first()
+            .is_some_and(|first| first & QUIC_LONG_HEADER_MASK == QUIC_LONG_HEADER_MASK)
+        && supported_version
+        && plausible_id
+    {
+        Protocol::Quic
+    } else {
+        Protocol::Udp
+    }
+}
+
+/// Keep observed QUIC tuples together without retaining an unbounded history.
+#[derive(Default)]
+struct QuicFlows {
+    seen: HashMap<FlowKey, i64>,
+}
+
+impl QuicFlows {
+    fn classify(&mut self, packet: &mut Packet) {
+        if packet.flow.protocol == Protocol::Tcp {
+            return;
+        }
+        let mut key = packet.flow;
+        key.protocol = Protocol::Udp;
+        let now = packet.at;
+        let known = self
+            .seen
+            .get(&key)
+            .is_some_and(|last| now >= *last && now - *last < QUIC_FLOW_IDLE_SECONDS);
+        if packet.flow.protocol == Protocol::Quic || known {
+            packet.flow.protocol = Protocol::Quic;
+            if !known && self.seen.len() >= MAX_QUIC_FLOWS {
+                self.seen
+                    .retain(|_, last| now >= *last && now - *last < QUIC_FLOW_IDLE_SECONDS);
+                if self.seen.len() >= MAX_QUIC_FLOWS {
+                    if let Some(oldest) = self
+                        .seen
+                        .iter()
+                        .min_by_key(|(_, last)| *last)
+                        .map(|(key, _)| *key)
+                    {
+                        self.seen.remove(&oldest);
+                    }
+                }
+            }
+            self.seen.insert(key, now);
+        }
     }
 }
 
@@ -154,8 +216,43 @@ mod tests {
 
     #[test]
     fn tells_quic_long_headers_from_plain_udp() {
-        let quic = build!(PacketBuilder::ipv4([192, 168, 1, 10], [1, 1, 1, 1], 64).udp(50_000, 443), &[0xc0, 0, 0, 0, 1]);
-        assert_eq!(parse_packet(&quic, true).unwrap().flow.protocol, Protocol::Quic);
-        assert_eq!(classify_udp(&[0x80]), Protocol::Udp);
+        let quic = build!(
+            PacketBuilder::ipv4([192, 168, 1, 10], [1, 1, 1, 1], 64).udp(50_000, 443),
+            &[0xc0, 0, 0, 0, 1, 0, 0]
+        );
+        assert_eq!(
+            parse_packet(&quic, true).unwrap().flow.protocol,
+            Protocol::Quic
+        );
+        assert_eq!(classify_udp(&[0x80], 50000, 443), Protocol::Udp);
+        assert_eq!(
+            classify_udp(&[0xc0, 0, 0, 0, 1, 0, 0], 50000, 53),
+            Protocol::Udp
+        );
+        assert_eq!(classify_udp(&[0xc0], 50000, 443), Protocol::Udp);
+    }
+
+    #[test]
+    fn quic_short_headers_follow_the_known_tuple_until_it_expires() {
+        let long = build!(
+            PacketBuilder::ipv4([192, 168, 1, 10], [1, 1, 1, 1], 64).udp(50_000, 443),
+            &[0xc0, 0, 0, 0, 1, 0, 0]
+        );
+        let short = build!(
+            PacketBuilder::ipv4([1, 1, 1, 1], [192, 168, 1, 10], 64).udp(443, 50_000),
+            &[0x40, 0]
+        );
+        let mut flows = QuicFlows::default();
+        let mut first = parse_packet(&long, true).unwrap();
+        first.at = 100;
+        flows.classify(&mut first);
+        let mut next = parse_packet(&short, false).unwrap();
+        next.at = 101;
+        flows.classify(&mut next);
+        assert_eq!(first.flow, next.flow);
+        let mut expired = parse_packet(&short, false).unwrap();
+        expired.at = 131;
+        flows.classify(&mut expired);
+        assert_eq!(expired.flow.protocol, Protocol::Udp);
     }
 }

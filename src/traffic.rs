@@ -58,6 +58,7 @@ struct AppTotals {
 struct TrackedConnection {
     connection: Connection,
     owner_lookups: u32,
+    last_owner_lookup: Option<Timestamp>,
 }
 
 /// Attributes packets to apps and keeps live totals, rates and open connections.
@@ -74,9 +75,13 @@ impl TrafficTracker {
         let tracked = self.connections.entry(packet.flow).or_insert_with(|| TrackedConnection {
             connection: Connection { app: None, flow: packet.flow, sent: 0, received: 0, last_seen: packet.at },
             owner_lookups: 0,
+            last_owner_lookup: None,
         });
-        if tracked.connection.app.is_none() && tracked.owner_lookups < MAX_OWNER_LOOKUPS {
+        // Packet bursts must not exhaust retries against the same cached socket table.
+        if tracked.connection.app.is_none() && tracked.owner_lookups < MAX_OWNER_LOOKUPS
+            && tracked.last_owner_lookup.is_none_or(|last| packet.at > last) {
             tracked.owner_lookups += 1;
+            tracked.last_owner_lookup = Some(packet.at);
             tracked.connection.app = owners.owner(&packet.flow);
         }
 
@@ -254,5 +259,31 @@ mod tests {
         }
         assert_eq!(owners.lookups.get(), MAX_OWNER_LOOKUPS);
         assert_eq!(tracker.snapshot().apps[0].app.as_str(), UNATTRIBUTED);
+    }
+    #[test]
+    fn burst_does_not_exhaust_owner_retries_before_cache_refresh() {
+        struct LateOwner(Cell<u32>);
+        impl SocketOwners for LateOwner {
+            fn owner(&self, _: &FlowKey) -> Option<AppName> {
+                self.0.set(self.0.get() + 1);
+                (self.0.get() == 2).then(|| AppName::new("browser"))
+            }
+        }
+        let mut tracker = TrafficTracker::default();
+        let owners = LateOwner(Cell::new(0));
+        for _ in 0..10 {
+            tracker.process(&packet(100, Direction::Outbound, 1), &owners);
+        }
+        assert_eq!(owners.0.get(), 1);
+        tracker.process(&packet(101, Direction::Inbound, 1), &owners);
+        assert_eq!(owners.0.get(), 2);
+        assert_eq!(
+            tracker.snapshot().connections[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "browser"
+        );
     }
 }
