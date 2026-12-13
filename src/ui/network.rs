@@ -156,7 +156,6 @@ fn application_workspace(
         .corner_radius(6)
         .inner_margin(14)
         .show(ui, |ui| {
-            ui.set_min_height(360.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Observed applications").strong());
                 ui.add(
@@ -538,7 +537,6 @@ fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
         .corner_radius(6)
         .inner_margin(14)
         .show(ui, |ui| {
-            ui.set_min_height(330.0);
             if entries.is_empty() {
                 apps::empty(
                     ui,

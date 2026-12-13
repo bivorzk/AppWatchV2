@@ -21,6 +21,7 @@ const SELECTION_BG: Color32 = Color32::from_rgb(20, 61, 86);
 const ACTIVE_BG: Color32 = Color32::from_rgb(25, 65, 88);
 
 const BODY_SIZE: f32 = 13.0;
+const SMALL_SIZE: f32 = 12.0;
 const BUTTON_SIZE: f32 = 12.0;
 const HEADING_SIZE: f32 = 18.0;
 const ITEM_SPACING: Vec2 = Vec2::new(8.0, 7.0);
@@ -55,6 +56,7 @@ pub fn apply(context: &egui::Context) {
     style.spacing.interact_size.y = MIN_INTERACT_HEIGHT;
     for (text_style, size) in [
         (egui::TextStyle::Body, BODY_SIZE),
+        (egui::TextStyle::Small, SMALL_SIZE),
         (egui::TextStyle::Button, BUTTON_SIZE),
         (egui::TextStyle::Heading, HEADING_SIZE),
     ] {
