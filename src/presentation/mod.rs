@@ -1,4 +1,5 @@
 pub(crate) mod apps;
+pub(crate) mod database;
 pub(crate) mod format;
 pub(crate) mod network;
 pub(crate) mod processes;

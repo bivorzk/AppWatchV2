@@ -1,4 +1,5 @@
 mod apps;
+mod database;
 mod inspection;
 mod network;
 mod process_icons;
@@ -10,7 +11,8 @@ use eframe::egui;
 
 use crate::{
     common::config::UI_REFRESH,
-    common::ports::{AppCrashSource, BootEventSource, Clock, RequestStoreFactory, StatsRepository, TrafficView, WindowControl},
+    common::ports::{AppCrashSource, BootEventSource, Clock, DatabaseInspector, RequestStoreFactory, StatsRepository,
+        TrafficView, WindowControl},
     presentation::{
         format,
         shell::{ShellViewModel, Tab},
@@ -27,7 +29,7 @@ pub struct AppWatchUi {
 
 impl AppWatchUi {
     pub fn new(
-        stats: impl StatsRepository + 'static,
+        stats: impl StatsRepository + DatabaseInspector + 'static,
         boot_events: impl BootEventSource + 'static,
         app_crashes: impl AppCrashSource + 'static,
         traffic: impl TrafficView + 'static,
@@ -149,6 +151,7 @@ impl AppWatchUi {
                 );
             }
             Tab::Requests => inspection::show(ui, &vm.inspection, &mut vm.requests),
+            Tab::Database => database::show(ui, &mut vm.database),
             Tab::System => system::show(
                 ui,
                 &vm.snapshot.boot_events,

@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     apps::{AppsViewModel, Period},
+    database::DatabaseViewModel,
     network::NetworkViewModel,
     processes::PROCESS_SNAPSHOT_REFRESH,
     requests::RequestsViewModel,
@@ -17,11 +18,15 @@ use crate::{
     traffic::network::AppTraffic,
     platform::ProcessEntry,
     common::ports::{
-        AppCrashSource, BootEventSource, Clock, RequestStoreFactory, StatsRepository, TrafficView,
+        AppCrashSource, BootEventSource, Clock, DatabaseInspector, ReadStore, RequestStoreFactory,
+        StatsRepository, TrafficView,
     },
     traffic::{ConnectionRecord, TrafficSnapshot},
     common::units::{Seconds, Timestamp},
 };
+
+/// Rows of the selected table shown on the Database tab.
+const DATABASE_SAMPLE_ROWS: usize = 20;
 
 /// How many saved connections the Network tab lists.
 const SAVED_CONNECTION_LIMIT: usize = 100;
@@ -44,15 +49,17 @@ pub(crate) enum Tab {
     Timeline,
     Network,
     Requests,
+    Database,
     System,
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 5] = [
+    pub(crate) const ALL: [Tab; 6] = [
         Tab::Apps,
         Tab::Timeline,
         Tab::Network,
         Tab::Requests,
+        Tab::Database,
         Tab::System,
     ];
 
@@ -62,6 +69,7 @@ impl Tab {
             Tab::Timeline => "Timeline",
             Tab::Network => "Network",
             Tab::Requests => "Requests",
+            Tab::Database => "Database",
             Tab::System => "System",
         }
     }
@@ -83,7 +91,7 @@ pub(crate) struct Snapshot {
 
 /// State and data loading of the whole window; the view only draws what it exposes.
 pub(crate) struct ShellViewModel {
-    stats: Box<dyn StatsRepository>,
+    stats: Box<dyn ReadStore>,
     boot_events: Box<dyn BootEventSource>,
     app_crashes: Box<dyn AppCrashSource>,
     traffic: Box<dyn TrafficView>,
@@ -99,6 +107,7 @@ pub(crate) struct ShellViewModel {
     request_store: RequestStoreFactory,
     pub(crate) requests: RequestsViewModel,
     pub(crate) network: NetworkViewModel,
+    pub(crate) database: DatabaseViewModel,
     /// Every process running on the device, so the Network view can list processes
     /// that have not (yet) transferred any traffic.
     pub(crate) running_processes: Vec<ProcessEntry>,
@@ -109,7 +118,7 @@ pub(crate) struct ShellViewModel {
 
 impl ShellViewModel {
     pub(crate) fn new(
-        stats: impl StatsRepository + 'static,
+        stats: impl StatsRepository + DatabaseInspector + 'static,
         boot_events: impl BootEventSource + 'static,
         app_crashes: impl AppCrashSource + 'static,
         traffic: impl TrafficView + 'static,
@@ -133,6 +142,7 @@ impl ShellViewModel {
             request_store,
             requests: RequestsViewModel::default(),
             network: NetworkViewModel::default(),
+            database: DatabaseViewModel::default(),
             running_processes: Vec::new(),
             last_running_refresh: None,
         }
@@ -179,6 +189,10 @@ impl ShellViewModel {
     pub(crate) fn refresh_if_due(&mut self) {
         // Picking another period must not wait for the next timer tick.
         if self.tab == Tab::Apps && self.snapshot.running_period != Some(self.apps.period) {
+            self.last_refresh = None;
+        }
+        // Selecting a table must not wait for the next timer tick either.
+        if self.tab == Tab::Database && self.database.sample_is_stale() {
             self.last_refresh = None;
         }
         if self
@@ -237,6 +251,13 @@ impl ShellViewModel {
                 }
             }
             Tab::Requests => {}
+            Tab::Database => {
+                self.database.schema = Some(self.stats.schema().map_err(|e| e.to_string()));
+                if let Some(table) = self.database.selected.clone() {
+                    let sample = self.stats.table_sample(&table, DATABASE_SAMPLE_ROWS);
+                    self.database.sample = Some((table, sample.map_err(|e| e.to_string())));
+                }
+            }
             Tab::System => {
                 // Marked before the query so a failing Event Log read is not retried every second.
                 if is_due(&mut self.last_boot_refresh, BOOT_EVENTS_REFRESH) {
@@ -292,6 +313,19 @@ mod tests {
         }
         fn running_between(&self, _: Timestamp, _: Timestamp) -> Result<Vec<(AppName, Seconds)>> {
             Ok(Vec::new())
+        }
+    }
+    impl DatabaseInspector for Fake {
+        fn schema(&self) -> Result<Vec<crate::common::domain::TableSchema>> {
+            Ok(vec![crate::common::domain::TableSchema {
+                name: "sessions".into(),
+                columns: Vec::new(),
+                rows: 3,
+            }])
+        }
+        fn table_sample(&self, table: &str, limit: usize) -> Result<crate::common::domain::TableSample> {
+            assert_eq!((table, limit), ("sessions", DATABASE_SAMPLE_ROWS));
+            Ok(crate::common::domain::TableSample { columns: vec!["id".into()], rows: vec![vec!["1".into()]] })
         }
     }
     impl BootEventSource for Fake {
@@ -380,6 +414,20 @@ mod tests {
 
         shell.select_tab(Tab::Apps);
         assert!(shell.error.is_none());
+    }
+
+    #[test]
+    fn the_database_tab_loads_the_schema_and_the_sample_of_a_newly_selected_table() {
+        let mut shell = shell();
+        shell.select_tab(Tab::Database);
+        shell.refresh_if_due();
+        assert_eq!(shell.database.schema.as_ref().unwrap().as_ref().unwrap()[0].rows, 3);
+        assert!(shell.database.sample.is_none());
+        shell.database.selected = Some("sessions".into());
+        assert!(shell.database.sample_is_stale());
+        shell.refresh_if_due();
+        assert!(!shell.database.sample_is_stale());
+        assert_eq!(shell.database.sample.as_ref().unwrap().1.as_ref().unwrap().rows[0][0], "1");
     }
 
     #[test]

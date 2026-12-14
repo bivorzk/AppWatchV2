@@ -89,3 +89,25 @@ pub struct RequestMetadata {
     pub duration_ms: Option<u64>,
     pub fingerprint: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnSchema {
+    pub name: String,
+    pub sql_type: String,
+    pub primary_key: bool,
+    pub not_null: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSchema {
+    pub name: String,
+    pub columns: Vec<ColumnSchema>,
+    pub rows: i64,
+}
+
+/// A few rows of one table, every value already rendered as text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSample {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}

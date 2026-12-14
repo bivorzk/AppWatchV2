@@ -2,7 +2,10 @@
 use std::{collections::HashSet, sync::{Arc, mpsc::RecvTimeoutError}, time::Duration};
 
 use crate::{
-    common::domain::{AppCrash, AppName, AppStats, BootEvent, RequestMetadata, Session, SessionId},
+    common::domain::{
+        AppCrash, AppName, AppStats, BootEvent, RequestMetadata, Session, SessionId, TableSample,
+        TableSchema,
+    },
     common::error::Result,
     traffic::network::{AppTraffic, FlowKey, Packet, ProcessOwner},
     traffic::{ConnectionRecord, TrafficDelta, TrafficSnapshot},
@@ -95,3 +98,14 @@ pub trait RequestRepository {
 /// Opens a repository on the thread that will use it.
 pub type RequestStoreFactory =
     Arc<dyn Fn() -> Result<Box<dyn RequestRepository>> + Send + Sync + 'static>;
+
+/// Read-only look at the database's own structure and contents.
+pub trait DatabaseInspector {
+    fn schema(&self) -> Result<Vec<TableSchema>>;
+    /// The newest `limit` rows of `table`; fails for a name the schema does not list.
+    fn table_sample(&self, table: &str, limit: usize) -> Result<TableSample>;
+}
+
+/// Everything the window reads from the database.
+pub trait ReadStore: StatsRepository + DatabaseInspector {}
+impl<T: StatsRepository + DatabaseInspector> ReadStore for T {}

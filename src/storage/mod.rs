@@ -1,5 +1,6 @@
 //! Data access layer: the only module that knows SQLite. Everything else depends on the
 //! repository traits in `common::ports`, which `SqliteStore` implements.
+mod inspector;
 mod requests;
 mod schema;
 mod sessions;
