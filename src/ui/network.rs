@@ -6,7 +6,7 @@ use crate::{
     inspection::Inspection,
     traffic::network::{AppTraffic, Connection},
     platform::ProcessEntry,
-    traffic::{TrafficSnapshot, UNATTRIBUTED},
+    traffic::{ConnectionRecord, TrafficSnapshot, UNATTRIBUTED},
 };
 
 use crate::presentation::processes::{
@@ -24,6 +24,7 @@ pub fn show(
     live: &TrafficSnapshot,
     running: &[ProcessEntry],
     history: &[AppTraffic],
+    connections: &[ConnectionRecord],
     inspection: &Inspection,
     vm: &mut crate::presentation::network::NetworkViewModel,
 ) {
@@ -103,6 +104,7 @@ pub fn show(
             process_workspace(ui, live, running, &mut vm.process_search, &mut vm.selected_process);
             http_activity(ui, inspection, &vm.search, &mut vm.request_filter, &mut vm.request_app);
             saved_traffic(ui, history);
+            saved_connections(ui, connections);
         });
 }
 
@@ -1061,6 +1063,39 @@ fn request_details(
                 },
             );
         });
+}
+
+fn saved_connections(ui: &mut egui::Ui, connections: &[ConnectionRecord]) {
+    section(
+        ui,
+        "Saved connections",
+        "The latest connections saved by this and earlier runs, newest first. Totals are the last saved values.",
+    );
+    if connections.is_empty() {
+        apps::empty(
+            ui,
+            "No saved connections yet",
+            "Connections are saved while capture runs.",
+        );
+        return;
+    }
+    table(
+        ui,
+        "saved_connections",
+        &["Started", "Application", "PID", "Protocol", "Remote", "Sent", "Received"],
+        |ui| {
+            for connection in connections {
+                ui.label(format::local_time(connection.start));
+                ui.label(RichText::new(connection.app.as_ref().map_or(UNATTRIBUTED, |app| app.as_str())).strong());
+                ui.label(connection.pid.map_or_else(|| "—".to_owned(), |pid| pid.to_string()));
+                ui.label(connection.protocol.label());
+                ui.label(connection.remote.to_string());
+                ui.label(format::bytes(connection.sent));
+                ui.label(format::bytes(connection.received));
+                ui.end_row();
+            }
+        },
+    );
 }
 
 fn saved_traffic(ui: &mut egui::Ui, history: &[AppTraffic]) {

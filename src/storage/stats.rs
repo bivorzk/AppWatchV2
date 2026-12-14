@@ -6,7 +6,7 @@ use crate::{
         ports::StatsRepository,
         units::{Seconds, Timestamp},
     },
-    traffic::network::AppTraffic,
+    traffic::{ConnectionRecord, network::{AppTraffic, Protocol}},
 };
 
 impl StatsRepository for SqliteStore {
@@ -23,6 +23,43 @@ impl StatsRepository for SqliteStore {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn recent_connections(&self, limit: usize) -> Result<Vec<ConnectionRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT run, seq, app, pid, protocol, local, remote, start_ts, end_ts, sent, received
+             FROM connections ORDER BY start_ts DESC, run DESC, seq DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            // shortcut: a row whose protocol or address no longer parses is skipped, not an error;
+            // only this program writes them, so it means a hand-edited database.
+            let parsed = (
+                Protocol::from_label(&row.get::<_, String>(4)?),
+                row.get::<_, String>(5)?.parse(),
+                row.get::<_, String>(6)?.parse(),
+            );
+            let (Some(protocol), Ok(local), Ok(remote)) = parsed else {
+                return Ok(None);
+            };
+            Ok(Some(ConnectionRecord {
+                run: row.get(0)?,
+                seq: row.get(1)?,
+                app: row.get::<_, Option<String>>(2)?.map(AppName::new),
+                pid: row.get(3)?,
+                protocol,
+                local,
+                remote,
+                start: row.get(7)?,
+                end: row.get(8)?,
+                sent: row.get(9)?,
+                received: row.get(10)?,
+            }))
+        })?;
+        Ok(rows
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     fn app_stats(&self) -> Result<Vec<AppStats>> {

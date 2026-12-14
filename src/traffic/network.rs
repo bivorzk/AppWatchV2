@@ -12,6 +12,12 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    pub fn from_label(label: &str) -> Option<Self> {
+        [Protocol::Tcp, Protocol::Udp, Protocol::Quic]
+            .into_iter()
+            .find(|protocol| protocol.label() == label)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Protocol::Tcp => "TCP",

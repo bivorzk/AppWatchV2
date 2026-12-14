@@ -19,9 +19,12 @@ use crate::{
     common::ports::{
         AppCrashSource, BootEventSource, Clock, RequestStoreFactory, StatsRepository, TrafficView,
     },
-    traffic::TrafficSnapshot,
+    traffic::{ConnectionRecord, TrafficSnapshot},
     common::units::{Seconds, Timestamp},
 };
+
+/// How many saved connections the Network tab lists.
+const SAVED_CONNECTION_LIMIT: usize = 100;
 
 /// How many saved requests the history list loads.
 const SAVED_REQUEST_LIMIT: usize = 200;
@@ -75,6 +78,7 @@ pub(crate) struct Snapshot {
     pub(crate) app_crashes: Vec<AppCrash>,
     pub(crate) system_loaded: bool,
     pub(crate) traffic_history: Vec<AppTraffic>,
+    pub(crate) saved_connections: Vec<ConnectionRecord>,
 }
 
 /// State and data loading of the whole window; the view only draws what it exposes.
@@ -219,6 +223,8 @@ impl ShellViewModel {
                     TRAFFIC_HISTORY_REFRESH,
                 ) {
                     self.snapshot.traffic_history = self.stats.traffic_totals()?;
+                    self.snapshot.saved_connections =
+                        self.stats.recent_connections(SAVED_CONNECTION_LIMIT)?;
                 }
                 // A whole-system process snapshot is taken rarely, and the last good one is
                 // kept when a read comes back empty: an empty list is never a real Windows
@@ -266,6 +272,9 @@ mod tests {
     struct Fake;
     impl StatsRepository for Fake {
         fn traffic_totals(&self) -> Result<Vec<AppTraffic>> {
+            Ok(Vec::new())
+        }
+        fn recent_connections(&self, _: usize) -> Result<Vec<ConnectionRecord>> {
             Ok(Vec::new())
         }
         fn app_stats(&self) -> Result<Vec<AppStats>> {

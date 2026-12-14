@@ -143,5 +143,13 @@ mod tests {
         );
         assert_eq!(rows[1].2.as_deref(), Some("browser"));
         assert_eq!(rows[1].8, 14);
+
+        use crate::common::ports::StatsRepository;
+        let recent = store.recent_connections(1).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!((recent[0].run, recent[0].seq), (2, 1));
+        assert_eq!(recent[0].protocol, Protocol::Quic);
+        assert_eq!(recent[0].remote, "[2606:4700::1111]:443".parse().unwrap());
+        assert_eq!(store.recent_connections(10).unwrap().len(), 2);
     }
 }

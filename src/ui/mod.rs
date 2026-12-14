@@ -143,6 +143,7 @@ impl AppWatchUi {
                     &live,
                     &vm.running_processes,
                     &vm.snapshot.traffic_history,
+                    &vm.snapshot.saved_connections,
                     &vm.inspection,
                     &mut vm.network,
                 );

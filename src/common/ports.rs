@@ -66,6 +66,8 @@ pub trait TrafficView {
 pub trait StatsRepository {
     /// Stored traffic per app, heaviest first.
     fn traffic_totals(&self) -> Result<Vec<AppTraffic>>;
+    /// The most recently started saved connections of all runs, newest first.
+    fn recent_connections(&self, limit: usize) -> Result<Vec<ConnectionRecord>>;
     /// Per-app totals, most used first.
     fn app_stats(&self) -> Result<Vec<AppStats>>;
     fn sessions_since(&self, since: Timestamp) -> Result<Vec<Session>>;
