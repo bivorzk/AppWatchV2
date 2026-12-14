@@ -1,148 +1,26 @@
-use chrono::TimeZone;
 use eframe::egui::{self, RichText};
 
 use super::{format, theme};
 use crate::{
-    domain::{AppName, AppStats, Session},
-    units::{Seconds, Timestamp},
+    common::domain::{AppName, AppStats, Session},
+    common::units::{Seconds, Timestamp},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Period {
-    AllTime,
-    Today,
-    Week,
-}
-
-impl Period {
-    fn label(self) -> &'static str {
-        match self {
-            Self::AllTime => "All time",
-            Self::Today => "Today",
-            Self::Week => "Last 7 days",
-        }
-    }
-    pub(super) fn since(self, now: Timestamp) -> Option<Timestamp> {
-        match self {
-            Self::AllTime => None,
-            Self::Today => chrono::DateTime::from_timestamp(now, 0)
-                .and_then(|at| {
-                    at.with_timezone(&chrono::Local)
-                        .date_naive()
-                        .and_hms_opt(0, 0, 0)
-                })
-                .and_then(|midnight| {
-                    // Some time zones move their clocks forward at midnight.
-                    (0..=180).find_map(|minutes| {
-                        chrono::Local
-                            .from_local_datetime(&(midnight + chrono::Duration::minutes(minutes)))
-                            .earliest()
-                    })
-                })
-                .map(|midnight| midnight.timestamp()),
-            Self::Week => Some(now - 604_800),
-        }
-    }
-}
-
-/// One row of the per-app table, for all time or for a period.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Row {
-    app: AppName,
-    active: Seconds,
-    running: Seconds,
-    sessions: i64,
-    longest: Seconds,
-    /// None when the app only ran in the background during the period.
-    last_used: Option<Timestamp>,
-}
-
-impl Row {
-    fn new(app: &AppName) -> Self {
-        Self {
-            app: app.clone(),
-            active: 0,
-            running: 0,
-            sessions: 0,
-            longest: 0,
-            last_used: None,
-        }
-    }
-}
-
-impl From<&AppStats> for Row {
-    fn from(stats: &AppStats) -> Self {
-        Self {
-            app: stats.app.clone(),
-            active: stats.active_seconds,
-            running: stats.running_seconds,
-            sessions: stats.session_count,
-            longest: stats.longest_session,
-            last_used: Some(stats.last_used),
-        }
-    }
-}
-
-/// Per-app rows for `start..end`, busiest first, and whether any active time is an estimate.
-///
-/// `running` arrives already clipped to the period and is exact. A session stores only its
-/// total active time, not when idle periods occurred, so a session crossing a boundary gets
-/// active time in proportion to its overlap; sessions fully inside the period are exact.
-fn period_rows(
-    sessions: &[Session],
-    running: &[(AppName, Seconds)],
-    start: Timestamp,
-    end: Timestamp,
-) -> (Vec<Row>, bool) {
-    let mut rows = std::collections::HashMap::<AppName, Row>::new();
-    let mut estimated = false;
-    for session in sessions {
-        let overlap = session.end.min(end) - session.start.max(start);
-        if overlap <= 0 {
-            continue;
-        }
-        let duration = session.end - session.start;
-        let active = session.active_seconds.clamp(0, duration);
-        let row = rows
-            .entry(session.app.clone())
-            .or_insert_with(|| Row::new(&session.app));
-        row.sessions += 1;
-        row.longest = row.longest.max(overlap);
-        row.last_used = row.last_used.max(Some(session.end.min(end)));
-        if overlap < duration {
-            estimated |= active > 0;
-            row.active += (active as i128 * overlap as i128 / duration as i128) as i64;
-        } else {
-            row.active += active;
-        }
-    }
-    for (app, seconds) in running.iter().filter(|(_, seconds)| *seconds > 0) {
-        rows.entry(app.clone())
-            .or_insert_with(|| Row::new(app))
-            .running = *seconds;
-    }
-    let mut rows: Vec<_> = rows.into_values().collect();
-    rows.sort_by(|a, b| {
-        (b.active, b.running)
-            .cmp(&(a.active, a.running))
-            .then_with(|| a.app.as_str().cmp(b.app.as_str()))
-    });
-    (rows, estimated)
-}
+use crate::presentation::apps::AppsViewModel;
+pub(super) use crate::presentation::apps::Period;
 
 pub fn show(
     ui: &mut egui::Ui,
     stats: &[AppStats],
     sessions: &[Session],
     running: &[(AppName, Seconds)],
-    search: &mut String,
     now: Timestamp,
-    period: &mut Period,
+    vm: &mut AppsViewModel,
 ) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            show_content(ui, stats, sessions, running, search, now, period);
+            show_content(ui, stats, sessions, running, now, vm);
         });
 }
 
@@ -151,9 +29,8 @@ fn show_content(
     stats: &[AppStats],
     sessions: &[Session],
     running: &[(AppName, Seconds)],
-    search: &mut String,
     now: Timestamp,
-    period: &mut Period,
+    vm: &mut AppsViewModel,
 ) {
     ui.label(RichText::new("App activity").size(28.0).strong());
     ui.label(RichText::new("A closer look at how you spend your time.").color(theme::MUTED));
@@ -161,13 +38,10 @@ fn show_content(
     ui.horizontal(|ui| {
         ui.label(RichText::new("View").color(theme::MUTED));
         for option in [Period::AllTime, Period::Today, Period::Week] {
-            ui.selectable_value(period, option, option.label());
+            ui.selectable_value(&mut vm.period, option, option.label());
         }
     });
-    let (rows, estimated) = match period.since(now) {
-        None => (stats.iter().map(Row::from).collect(), false),
-        Some(start) => period_rows(sessions, running, start, now),
-    };
+    let (rows, estimated) = vm.rows(stats, sessions, running, now);
     let active: Seconds = rows.iter().map(|row| row.active).sum();
     let session_count: i64 = rows.iter().map(|row| row.sessions).sum();
     egui::Frame::new()
@@ -214,7 +88,7 @@ fn show_content(
         ui.label(
             RichText::new(format!(
                 "{} active time, compared with your most used app.",
-                period.label()
+                vm.period.label()
             ))
             .color(theme::MUTED),
         );
@@ -226,8 +100,11 @@ fn show_content(
         ui.vertical(|ui| {
             ui.label(RichText::new("Your apps").size(19.0).strong());
             ui.label(
-                RichText::new(format!("{} usage, sorted by active time", period.label()))
-                    .color(theme::MUTED),
+                RichText::new(format!(
+                    "{} usage, sorted by active time",
+                    vm.period.label()
+                ))
+                .color(theme::MUTED),
             );
             if estimated {
                 ui.label(
@@ -242,14 +119,14 @@ fn show_content(
         });
         ui.add_space(24.0);
         ui.add(
-            egui::TextEdit::singleline(search)
+            egui::TextEdit::singleline(&mut vm.search)
                 .hint_text("Search apps")
                 .desired_width(200.0),
         );
     });
     ui.add_space(12.0);
     if rows.is_empty() {
-        let (title, detail) = if *period == Period::AllTime {
+        let (title, detail) = if vm.period == Period::AllTime {
             (
                 "No activity recorded yet",
                 "Open and use an app, then check back here.",
@@ -263,7 +140,7 @@ fn show_content(
         empty(ui, title, detail);
         return;
     }
-    let query = search.trim().to_lowercase();
+    let query = vm.search.trim().to_lowercase();
     let filtered: Vec<_> = rows
         .iter()
         .filter(|row| row.app.as_str().to_lowercase().contains(&query))
@@ -343,91 +220,4 @@ pub(super) fn empty(ui: &mut egui::Ui, title: &str, detail: &str) {
             ui.label(RichText::new(title).strong());
             ui.label(RichText::new(detail).color(theme::MUTED));
         });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::domain::AppName;
-
-    fn session(app: &str, start: Timestamp, end: Timestamp, active: Seconds) -> Session {
-        Session {
-            app: AppName::new(app),
-            start,
-            end,
-            active_seconds: active,
-        }
-    }
-
-    #[test]
-    fn session_crossing_the_start_is_clipped_and_marked_estimated() {
-        let (rows, estimated) = period_rows(&[session("app", 100, 200, 80)], &[], 150, 250);
-        assert!(estimated);
-        assert_eq!(
-            (rows[0].active, rows[0].longest, rows[0].last_used),
-            (40, 50, Some(200))
-        );
-        // A session still open at the end of the period is clipped there too.
-        let (rows, _) = period_rows(&[session("app", 100, 200, 80)], &[], 0, 150);
-        assert_eq!(
-            (rows[0].active, rows[0].longest, rows[0].last_used),
-            (40, 50, Some(150))
-        );
-    }
-
-    #[test]
-    fn sessions_inside_the_period_are_exact_and_outside_ones_dropped() {
-        let sessions = [
-            session("a", 100, 200, 80),
-            session("a", 300, 350, 10),
-            session("old", 0, 100, 50), // ends exactly at the period start
-            session("new", 400, 500, 50), // starts after the period end
-        ];
-        let (rows, estimated) = period_rows(&sessions, &[], 100, 400);
-        assert!(!estimated);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            (rows[0].active, rows[0].sessions, rows[0].longest),
-            (90, 2, 100)
-        );
-    }
-
-    #[test]
-    fn running_time_is_kept_and_background_only_apps_get_a_row() {
-        let running = [
-            (AppName::new("a"), 70),
-            (AppName::new("tray"), 300),
-            (AppName::new("zero"), 0),
-        ];
-        let (rows, estimated) = period_rows(&[session("a", 100, 200, 80)], &running, 100, 400);
-        assert!(!estimated);
-        let names: Vec<_> = rows.iter().map(|row| row.app.as_str()).collect();
-        assert_eq!(names, ["a", "tray"]);
-        assert_eq!((rows[0].active, rows[0].running), (80, 70));
-        assert_eq!(
-            (rows[1].active, rows[1].running, rows[1].last_used),
-            (0, 300, None)
-        );
-    }
-
-    #[test]
-    fn fully_idle_boundary_session_is_not_an_estimate() {
-        let (rows, estimated) = period_rows(&[session("a", 0, 200, 0)], &[], 100, 300);
-        assert!(!estimated);
-        assert_eq!((rows[0].active, rows[0].sessions), (0, 1));
-    }
-
-    #[test]
-    fn today_starts_at_local_midnight() {
-        let now = chrono::Local::now();
-        let start = Period::Today.since(now.timestamp()).unwrap();
-        let local_start = chrono::DateTime::from_timestamp(start, 0)
-            .unwrap()
-            .with_timezone(&chrono::Local);
-        assert_eq!(local_start.date_naive(), now.date_naive());
-        assert_eq!(
-            local_start.time(),
-            chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
-        );
-    }
 }

@@ -1,36 +1,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod clock;
-mod config;
-mod domain;
-mod error;
-mod health;
+mod activity;
+mod common;
 mod inspection;
-mod inspection_history;
-mod launch;
-mod monitor;
-mod network;
 mod platform;
-mod ports;
+mod presentation;
 mod storage;
-mod tracker;
 mod traffic;
-mod traffic_monitor;
-mod trust;
 mod ui;
-mod units;
 
-use std::{env, error::Error, path::Path};
+use std::{env, error::Error, path::Path, sync::Arc};
 
-use clock::SystemClock;
-use monitor::Monitor;
+use activity::monitor::Monitor;
+use common::{
+    clock::SystemClock,
+    config,
+    ports::{RequestRepository, RequestStoreFactory},
+};
 use platform::{
     EventLogAppCrashes, EventLogBootEvents, IpHelperSocketOwners, Tray, WinDivertCapture,
     WindowsForeground, WindowsIdle, WindowsRunning,
 };
 use storage::SqliteStore;
 use traffic::{SharedTraffic, TrafficSnapshot};
-use traffic_monitor::TrafficMonitor;
+use traffic::monitor::TrafficMonitor;
 use ui::AppWatchUi;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -49,34 +42,43 @@ fn main() -> Result<(), Box<dyn Error>> {
     .spawn();
 
     let traffic = SharedTraffic::default();
-    match WinDivertCapture::start() {
+    let traffic_worker = match WinDivertCapture::start() {
         Ok(source) => {
             let store = SqliteStore::open(&database)?;
-            TrafficMonitor::new(
-                source,
-                IpHelperSocketOwners::default(),
-                SystemClock,
-                store,
-                traffic.clone(),
+            Some(
+                TrafficMonitor::new(
+                    source,
+                    IpHelperSocketOwners::default(),
+                    SystemClock,
+                    store,
+                    traffic.clone(),
+                )
+                .spawn(),
             )
-            .spawn();
         }
-        Err(error) => traffic.publish(TrafficSnapshot {
-            error: Some(format!(
-                "Network capture unavailable (start AppWatch as administrator): {error}"
-            )),
-            ..Default::default()
-        }),
-    }
+        Err(error) => {
+            traffic.publish(TrafficSnapshot {
+                error: Some(format!(
+                    "Network capture unavailable (start AppWatch as administrator): {error}"
+                )),
+                ..Default::default()
+            });
+            None
+        }
+    };
 
     let ui_store = SqliteStore::open(&database)?;
+    let request_database = database.clone();
+    let request_store: RequestStoreFactory = Arc::new(move || {
+        Ok(Box::new(SqliteStore::open(&request_database)?) as Box<dyn RequestRepository>)
+    });
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(config::APP_TITLE)
             .with_inner_size(config::WINDOW_SIZE),
         ..Default::default()
     };
-    eframe::run_native(
+    let ui_result = eframe::run_native(
         config::APP_TITLE,
         options,
         Box::new(|context| {
@@ -87,7 +89,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 EventLogAppCrashes,
                 traffic,
                 SystemClock,
-            );
+                request_store,
+            )
+            .with_proxy_started();
             // Without a tray icon a hidden window could never be reopened, so closing just exits.
             Ok(Box::new(match Tray::start() {
                 Ok(tray) => app.with_window_control(tray),
@@ -97,7 +101,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }))
         }),
-    )?;
+    );
+    if let Some(worker) = traffic_worker {
+        worker.stop_and_join();
+    }
+    ui_result?;
     Ok(())
 }
 
@@ -106,7 +114,7 @@ fn run_cli(arguments: &[String]) -> Result<(), String> {
     match arguments.first().map(String::as_str) {
         Some("launch") => {
             let executable = arguments.get(1).ok_or_else(usage)?;
-            let pid = launch::launch_through_proxy(Path::new(executable), &arguments[2..], &proxy)?;
+            let pid = inspection::launch::launch_through_proxy(Path::new(executable), &arguments[2..], &proxy)?;
             println!("Launched {executable} through {proxy} (PID {pid}).");
             Ok(())
         }
@@ -116,7 +124,7 @@ fn run_cli(arguments: &[String]) -> Result<(), String> {
                 .ok_or_else(usage)?
                 .parse()
                 .map_err(|_| format!("relaunch expects a numeric PID\n\n{}", usage()))?;
-            launch::relaunch_through_proxy(pid, &proxy)?;
+            inspection::launch::relaunch_through_proxy(pid, &proxy)?;
             println!("Relaunched PID {pid} through {proxy}.");
             Ok(())
         }

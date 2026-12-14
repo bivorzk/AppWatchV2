@@ -1,17 +1,11 @@
-use std::{os::windows::process::CommandExt, process::Command};
-
-use chrono::DateTime;
-
+use super::event_log;
 use crate::{
-    clock::SystemClock,
-    domain::{BootEvent, BootEventKind},
-    error::Result,
-    ports::{BootEventSource, Clock},
-    units::{MILLIS_PER_SECOND, Seconds, Timestamp},
+    common::domain::{BootEvent, BootEventKind},
+    common::error::Result,
+    common::ports::BootEventSource,
+    common::units::{Seconds, Timestamp},
 };
 
-/// Keeps `wevtutil` from flashing a console window.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const KERNEL_POWER: &str = "Microsoft-Windows-Kernel-Power";
 const EVENT_LOG: &str = "EventLog";
 /// shortcut: a start this soon after a clean shutdown counts as a restart (event 1074 only names
@@ -26,10 +20,26 @@ struct EventSpec {
 
 /// Event Log (not `LastBootUpTime`) is used because Fast Startup makes "Shut down" a partial hibernate.
 const EVENT_SPECS: [EventSpec; 4] = [
-    EventSpec { provider: EVENT_LOG, id: 6005, kind: BootEventKind::Start },
-    EventSpec { provider: EVENT_LOG, id: 6006, kind: BootEventKind::CleanShutdown },
-    EventSpec { provider: EVENT_LOG, id: 6008, kind: BootEventKind::Unexpected },
-    EventSpec { provider: KERNEL_POWER, id: 41, kind: BootEventKind::Unexpected },
+    EventSpec {
+        provider: EVENT_LOG,
+        id: 6005,
+        kind: BootEventKind::Start,
+    },
+    EventSpec {
+        provider: EVENT_LOG,
+        id: 6006,
+        kind: BootEventKind::CleanShutdown,
+    },
+    EventSpec {
+        provider: EVENT_LOG,
+        id: 6008,
+        kind: BootEventKind::Unexpected,
+    },
+    EventSpec {
+        provider: KERNEL_POWER,
+        id: 41,
+        kind: BootEventKind::Unexpected,
+    },
 ];
 
 /// Reads boot and shutdown events from the System log through `wevtutil`.
@@ -37,34 +47,25 @@ pub struct EventLogBootEvents;
 
 impl BootEventSource for EventLogBootEvents {
     fn events_since(&self, since: Timestamp) -> Result<Vec<BootEvent>> {
-        let age_millis = (SystemClock.now() - since).max(0) * MILLIS_PER_SECOND;
-        let output = Command::new("wevtutil")
-            .args(["qe", "System", &format!("/q:{}", build_query(age_millis)), "/rd:true", "/f:xml"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()?;
-        Ok(mark_restarts(parse_events(&String::from_utf8_lossy(&output.stdout))))
+        let filters = EVENT_SPECS.map(|spec| (spec.provider, spec.id));
+        let xml = event_log::query("System", &filters, since)?;
+        Ok(mark_restarts(parse_events(&xml)))
     }
 }
 
-fn build_query(age_millis: i64) -> String {
-    let sources = EVENT_SPECS
-        .iter()
-        .map(|spec| format!("(Provider[@Name='{}'] and EventID={})", spec.provider, spec.id))
-        .collect::<Vec<_>>()
-        .join(" or ");
-    format!("*[System[({sources}) and TimeCreated[timediff(@SystemTime) <= {age_millis}]]]")
-}
-
 fn parse_events(xml: &str) -> Vec<BootEvent> {
-    xml.split("<Event ").skip(1).filter_map(parse_event).collect()
-}
-
-fn parse_event(event: &str) -> Option<BootEvent> {
-    let provider = between(event, "Provider Name='", "'")?;
-    let id: u32 = between(event.split_once("<EventID")?.1.split_once('>')?.1, "", "<")?.trim().parse().ok()?;
-    let time = between(event, "SystemTime='", "'")?;
-    let spec = EVENT_SPECS.iter().find(|spec| spec.provider == provider && spec.id == id)?;
-    Some(BootEvent { at: DateTime::parse_from_rfc3339(time).ok()?.timestamp(), kind: spec.kind })
+    event_log::entries(xml)
+        .into_iter()
+        .filter_map(|entry| {
+            let spec = EVENT_SPECS
+                .iter()
+                .find(|spec| spec.provider == entry.provider && spec.id == entry.id)?;
+            Some(BootEvent {
+                at: entry.at,
+                kind: spec.kind,
+            })
+        })
+        .collect()
 }
 
 /// Expects newest first: a `Start` directly after (older than) a `CleanShutdown` becomes a `Restart`.
@@ -81,11 +82,6 @@ fn mark_restarts(mut events: Vec<BootEvent>) -> Vec<BootEvent> {
     events
 }
 
-fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
-    let rest = text.split_once(start)?.1;
-    Some(rest.split_once(end)?.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,7 +95,13 @@ mod tests {
     #[test]
     fn parses_known_events_and_ignores_other_providers() {
         let events = parse_events(SAMPLE);
-        assert_eq!(events, [BootEvent { at: 1_796_990_087, kind: BootEventKind::Start }]);
+        assert_eq!(
+            events,
+            [BootEvent {
+                at: 1_796_990_087,
+                kind: BootEventKind::Start
+            }]
+        );
     }
 
     #[test]
@@ -107,10 +109,22 @@ mod tests {
         let event = |at, kind| BootEvent { at, kind };
         let kinds = |events| -> Vec<_> { mark_restarts(events).iter().map(|e| e.kind).collect() };
 
-        let quick = vec![event(1_050, BootEventKind::Start), event(1_000, BootEventKind::CleanShutdown)];
-        assert_eq!(kinds(quick), [BootEventKind::Restart, BootEventKind::CleanShutdown]);
+        let quick = vec![
+            event(1_050, BootEventKind::Start),
+            event(1_000, BootEventKind::CleanShutdown),
+        ];
+        assert_eq!(
+            kinds(quick),
+            [BootEventKind::Restart, BootEventKind::CleanShutdown]
+        );
 
-        let late = vec![event(5_000, BootEventKind::Start), event(1_000, BootEventKind::CleanShutdown)];
-        assert_eq!(kinds(late), [BootEventKind::Start, BootEventKind::CleanShutdown]);
+        let late = vec![
+            event(5_000, BootEventKind::Start),
+            event(1_000, BootEventKind::CleanShutdown),
+        ];
+        assert_eq!(
+            kinds(late),
+            [BootEventKind::Start, BootEventKind::CleanShutdown]
+        );
     }
 }

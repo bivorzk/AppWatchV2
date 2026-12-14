@@ -1,5 +1,3 @@
-use std::sync::{Arc, Mutex};
-
 use eframe::egui::{self, RichText};
 
 use super::{apps, format, theme};
@@ -8,42 +6,36 @@ use crate::inspection::{ADDRESS, Inspection};
 pub fn show(
     ui: &mut egui::Ui,
     inspection: &Inspection,
-    selected: &mut Option<u64>,
-    executable: &mut String,
-    arguments: &mut String,
-    pid: &mut String,
-    message: &mut Option<String>,
+    vm: &mut crate::presentation::requests::RequestsViewModel,
 ) {
-    let trust_confirm_id = egui::Id::new("inspection_trust_confirm");
-    let trust_result_id = egui::Id::new("inspection_trust_result");
-    let relaunch_all_id = egui::Id::new("inspection_relaunch_all_confirm");
-    let relaunch_all_result_id = egui::Id::new("inspection_relaunch_all_result");
-    let mut confirm_relaunch_all = ui.data_mut(|data| data.get_temp::<bool>(relaunch_all_id).unwrap_or(false));
-    let relaunch_all_result = ui.data_mut(|data| {
-        data.get_temp::<Arc<Mutex<Option<String>>>>(relaunch_all_result_id).unwrap_or_else(|| {
-            let result = Arc::new(Mutex::new(None));
-            data.insert_temp(relaunch_all_result_id, result.clone());
-            result
-        })
-    });
-    let mut confirm_trust = ui.data_mut(|data| data.get_temp::<bool>(trust_confirm_id).unwrap_or(false));
-    let trust_result = ui.data_mut(|data| {
-        data.get_temp::<Arc<Mutex<Option<String>>>>(trust_result_id).unwrap_or_else(|| {
-            let result = Arc::new(Mutex::new(None));
-            data.insert_temp(trust_result_id, result.clone());
-            result
-        })
-    });
-    let (running, error, history_error, cert_path, entries) = {
-        let state = inspection.state.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            state.running,
-            state.message.clone(),
-            state.history_error.clone(),
-            state.cert_path.clone(),
-            state.entries.clone(),
-        )
-    };
+    let crate::presentation::requests::RequestsSnapshot {
+        running,
+        error,
+        history_error,
+        cert_path,
+        entries,
+    } = crate::presentation::requests::snapshot(inspection);
+    let entries = vm.visible_rows(entries);
+    let paused = vm.is_paused();
+    let mut pause_clicked = false;
+    let crate::presentation::requests::RequestsViewModel {
+        selected,
+        executable,
+        arguments,
+        pid,
+        message,
+        confirm_pid,
+        confirm_trust: trust_state,
+        confirm_relaunch_all: relaunch_all_state,
+        trust_result,
+        relaunch_all_result,
+        hide_ja4_differences,
+        saved_requested,
+        saved,
+        ..
+    } = vm;
+    let mut confirm_relaunch_all = *relaunch_all_state;
+    let mut confirm_trust = *trust_state;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.label(RichText::new("Request inspection").size(28.0).strong());
         ui.label(RichText::new("Inspect HTTP and HTTPS requests sent through the local proxy.").color(theme::MUTED));
@@ -55,10 +47,14 @@ pub fn show(
                 if running {
                     if ui.button("Stop proxy").clicked() { inspection.stop(); }
                 } else if ui.button("Start proxy").clicked() {
-                    if let Some(base) = dirs::data_local_dir() { inspection.start(base.join("AppWatch")); }
+                    if let Err(error) = crate::presentation::requests::start_proxy(inspection) { *message = Some(error); }
                 }
+                if ui.button(if paused { "Resume list" } else { "Pause list" }).on_hover_text("Freezes the list below; capture and saving continue.").clicked() {
+                    pause_clicked = true;
+                }
+                ui.checkbox(hide_ja4_differences, "Hide JA4 differences");
                 if ui.button("Clear requests").clicked() {
-                    inspection.state.lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
+                    inspection.clear_requests();
                     *selected = None;
                 }
             });
@@ -72,13 +68,12 @@ pub fn show(
                     if ui.button("Trust HTTPS certificate…").clicked() { confirm_trust = true; }
                 });
             }
-            if let Some(result) = trust_result.lock().unwrap_or_else(|e| e.into_inner()).as_deref() { ui.label(result); }
+            if let Some(result) = crate::presentation::requests::result_message(trust_result) { ui.label(result); }
             ui.label(RichText::new("Request metadata, including URLs, is saved locally. Headers and body previews stay in memory and may contain sensitive data.").small().color(theme::MUTED));
             if let Some(error) = &history_error { ui.colored_label(theme::DANGER, error); }
         });
         ui.add_space(12.0);
         egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE_SOFT)).corner_radius(6).inner_margin(18).show(ui, |ui| {
-            let confirm_id = egui::Id::new("inspection_relaunch_confirm");
             ui.label(RichText::new("Launch through proxy").size(19.0).strong());
             ui.label(RichText::new("The proxy must be running. Browser runtimes receive their native proxy flags automatically.").color(theme::MUTED));
             ui.add_space(8.0);
@@ -86,32 +81,28 @@ pub fn show(
                 ui.add(egui::TextEdit::singleline(executable).hint_text("Executable path").desired_width(360.0));
                 ui.add(egui::TextEdit::singleline(arguments).hint_text("Arguments").desired_width(220.0));
                 if ui.button("Launch").clicked() {
-                    let args = arguments.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
-                    *message = Some(match crate::launch::launch_through_proxy(std::path::Path::new(executable.trim()), &args, &format!("http://{ADDRESS}")) {
-                        Ok(child) => format!("Started process {child} through the proxy."),
-                        Err(error) => error,
-                    });
+                    *message = Some(crate::presentation::requests::launch(executable, arguments));
                 }
             });
             ui.horizontal_wrapped(|ui| {
                 ui.add(egui::TextEdit::singleline(pid).hint_text("PID to relaunch").desired_width(150.0));
                 if ui.button("Relaunch").clicked() {
                     match pid.trim().parse::<u32>() {
-                        Ok(value) => { ui.data_mut(|data| data.insert_temp(confirm_id, value)); }
+                        Ok(value) => { *confirm_pid = Some(value); }
                         Err(_) => *message = Some("Enter a numeric process ID.".to_owned()),
                     }
                 }
                 if ui.button("Relaunch all open apps…").clicked() { confirm_relaunch_all = true; }
             });
-            if let Some(result) = relaunch_all_result.lock().unwrap_or_else(|e| e.into_inner()).as_deref() { ui.label(result); }
-            if let Some(value) = ui.data(|data| data.get_temp::<u32>(confirm_id)) {
+            if let Some(result) = crate::presentation::requests::result_message(relaunch_all_result) { ui.label(result); }
+            if let Some(value) = *confirm_pid {
                 ui.colored_label(theme::WARNING, format!("Relaunching PID {value} force-closes it and starts it again through the proxy without its original arguments. Unsaved work in that process is lost."));
                 ui.horizontal(|ui| {
                     if ui.button("Force close and relaunch").clicked() {
-                        ui.data_mut(|data| data.remove::<u32>(confirm_id));
-                        *message = Some(crate::launch::relaunch_through_proxy(value, &format!("http://{ADDRESS}")).map(|()| format!("Relaunched PID {value} through the proxy.")).unwrap_or_else(|error| error));
+                        *confirm_pid = None;
+                        *message = Some(crate::presentation::requests::relaunch(value));
                     }
-                    if ui.button("Cancel").clicked() { ui.data_mut(|data| data.remove::<u32>(confirm_id)); }
+                    if ui.button("Cancel").clicked() { *confirm_pid = None; }
                 });
             }
             if let Some(message) = message.as_deref() { ui.label(RichText::new(message).color(theme::ACCENT)); }
@@ -123,12 +114,15 @@ pub fn show(
         if ui.available_width() >= 900.0 {
             ui.columns(2, |columns| {
                 request_list(&mut columns[0], &entries, selected);
-                request_details(&mut columns[1], &entries, *selected);
+                let detail = crate::presentation::requests::selected_entry(inspection, *selected);
+                request_details(&mut columns[1], detail.as_ref());
             });
         } else {
             request_list(ui, &entries, selected);
-            request_details(ui, &entries, *selected);
+            let detail = crate::presentation::requests::selected_entry(inspection, *selected);
+            request_details(ui, detail.as_ref());
         }
+        saved_history(ui, saved, saved_requested);
 
     });
     if confirm_trust {
@@ -138,14 +132,8 @@ pub fn show(
                 ui.horizontal(|ui| {
                     if ui.button("Trust certificate").clicked() {
                         if let Some(path) = cert_path.clone() {
-                            let result = trust_result.clone();
                             let context = ui.ctx().clone();
-                            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some("Installing certificate…".into());
-                            std::thread::spawn(move || {
-                                let message = crate::trust::trust_user_root(&path).map(|()| "Certificate trusted for this Windows user.".to_owned()).unwrap_or_else(|error| error);
-                                *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
-                                context.request_repaint();
-                            });
+                            crate::presentation::requests::run_background(trust_result.clone(), "Installing certificate…", move || crate::presentation::requests::trust_certificate(&path), move || context.request_repaint());
                         }
                         confirm_trust = false;
                     }
@@ -159,29 +147,24 @@ pub fn show(
                 ui.label("This force-closes processes with visible windows and restarts them through the proxy without their original arguments. Unsaved work may be lost, and games with anti-cheat may object to proxying. Save your work first.");
                 ui.horizontal(|ui| {
                     if ui.button("Force close and relaunch all").clicked() {
-                        let result = relaunch_all_result.clone();
                         let context = ui.ctx().clone();
-                        *result.lock().unwrap_or_else(|e| e.into_inner()) = Some("Relaunching open applications…".into());
-                        std::thread::spawn(move || {
-                            let message = crate::launch::relaunch_open_apps_through_proxy(&format!("http://{ADDRESS}"))
-                                .map(|(ok, failed)| format!("Relaunched {ok} applications; {failed} failed."))
-                                .unwrap_or_else(|error| error);
-                            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
-                            context.request_repaint();
-                        });
+                        crate::presentation::requests::run_background(relaunch_all_result.clone(), "Relaunching open applications…", crate::presentation::requests::relaunch_all, move || context.request_repaint());
                         confirm_relaunch_all = false;
                     }
                     if ui.button("Cancel").clicked() { confirm_relaunch_all = false; }
                 });
             });
     }
-    ui.data_mut(|data| data.insert_temp(trust_confirm_id, confirm_trust));
-    ui.data_mut(|data| data.insert_temp(relaunch_all_id, confirm_relaunch_all));
+    *trust_state = confirm_trust;
+    *relaunch_all_state = confirm_relaunch_all;
+    if pause_clicked {
+        vm.toggle_pause(&crate::presentation::requests::snapshot(inspection).entries);
+    }
 }
 
 fn request_list(
     ui: &mut egui::Ui,
-    entries: &std::collections::VecDeque<crate::inspection::Entry>,
+    entries: &[crate::presentation::requests::RequestRow],
     selected: &mut Option<u64>,
 ) {
     ui.add_space(22.0);
@@ -206,7 +189,9 @@ fn request_list(
                     .striped(true)
                     .spacing([20.0, 8.0])
                     .show(ui, |ui| {
-                        for label in ["Time", "Process", "Method", "Status", "Duration", "JA4", "URL"] {
+                        for label in [
+                            "Time", "Process", "Method", "Status", "Duration", "JA4", "URL",
+                        ] {
                             ui.label(RichText::new(label).small().color(theme::MUTED));
                         }
                         ui.end_row();
@@ -245,12 +230,8 @@ fn request_list(
     }
 }
 
-fn request_details(
-    ui: &mut egui::Ui,
-    entries: &std::collections::VecDeque<crate::inspection::Entry>,
-    selected: Option<u64>,
-) {
-    if let Some(entry) = entries.iter().find(|entry| Some(entry.id) == selected) {
+fn request_details(ui: &mut egui::Ui, entry: Option<&crate::inspection::Entry>) {
+    if let Some(entry) = entry {
         ui.add_space(22.0);
         ui.label(RichText::new("Request headers").size(19.0).strong());
         ui.label(RichText::new(&entry.url).color(theme::MUTED));
@@ -268,19 +249,37 @@ fn request_details(
                 }),
             );
         }
-        ui.label(RichText::new(format!(
-            "Status: {}  ·  Duration: {}",
-            entry.status.map_or_else(|| "Pending".to_owned(), |status| status.to_string()),
-            duration_label(entry.duration_ms),
-        )).color(theme::MUTED));
+        ui.label(
+            RichText::new(format!(
+                "Status: {}  ·  Duration: {}",
+                entry
+                    .status
+                    .map_or_else(|| "Pending".to_owned(), |status| status.to_string()),
+                duration_label(entry.duration_ms),
+            ))
+            .color(theme::MUTED),
+        );
+        connection_details(ui, entry);
         ui.add_space(8.0);
         headers_grid(ui, "inspection_headers", &entry.headers);
-        body_preview(ui, "Request body preview", "inspection_body", &entry.body, entry.body_truncated);
+        body_preview(
+            ui,
+            "Request body preview",
+            "inspection_body",
+            &entry.body,
+            entry.body_truncated,
+        );
         ui.add_space(16.0);
         ui.label(RichText::new("Response headers").size(19.0).strong());
         ui.add_space(8.0);
         headers_grid(ui, "inspection_response_headers", &entry.response_headers);
-        body_preview(ui, "Response body preview", "inspection_response_body", &entry.response_body, entry.response_body_truncated);
+        body_preview(
+            ui,
+            "Response body preview",
+            "inspection_response_body",
+            &entry.response_body,
+            entry.response_body_truncated,
+        );
     } else {
         ui.add_space(22.0);
         apps::empty(
@@ -291,6 +290,79 @@ fn request_details(
     }
 }
 
+fn connection_details(ui: &mut egui::Ui, entry: &crate::inspection::Entry) {
+    ui.label(
+        RichText::new(format!(
+            "Process: {}  ·  PID: {}  ·  Client socket: {}  ·  {}",
+            entry.process,
+            entry.pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string()),
+            entry.client,
+            if entry.tls { "TLS (decrypted by the proxy)" } else { "plain HTTP" },
+        ))
+        .color(theme::MUTED),
+    );
+    ui.label(
+        RichText::new(if entry.ja4.is_some() {
+            "Fingerprint: JA4 of this client's TLS handshake."
+        } else {
+            "Fingerprint: unavailable (not TLS, or the tunnel was passed through)."
+        })
+        .color(theme::MUTED),
+    );
+}
+
+/// Requests saved by earlier runs too, loaded on demand from the request store.
+fn saved_history(
+    ui: &mut egui::Ui,
+    saved: &Option<Result<Vec<crate::common::domain::RequestMetadata>, String>>,
+    requested: &mut bool,
+) {
+    ui.add_space(22.0);
+    ui.label(RichText::new("Saved request history").size(19.0).strong());
+    ui.label(
+        RichText::new("Metadata kept on disk across runs; headers and bodies are never saved.")
+            .color(theme::MUTED),
+    );
+    if ui.button("Load latest saved requests").clicked() {
+        *requested = true;
+    }
+    match saved {
+        None => {}
+        Some(Err(error)) => {
+            ui.colored_label(theme::DANGER, format!("Could not read request history: {error}"));
+        }
+        Some(Ok(items)) if items.is_empty() => {
+            ui.label("No saved requests yet.");
+        }
+        Some(Ok(items)) => {
+            egui::ScrollArea::both()
+                .id_salt("saved_requests")
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("saved_requests_grid")
+                        .striped(true)
+                        .spacing([20.0, 8.0])
+                        .show(ui, |ui| {
+                            for label in ["Time", "Process", "Method", "Status", "Duration", "JA4", "URL"] {
+                                ui.label(RichText::new(label).small().color(theme::MUTED));
+                            }
+                            ui.end_row();
+                            for item in items {
+                                ui.label(format::local_time(item.at));
+                                ui.label(&item.process);
+                                ui.label(RichText::new(&item.method).color(theme::ACCENT));
+                                ui.label(item.status.map_or_else(|| "—".to_owned(), |status| status.to_string()));
+                                ui.label(duration_label(item.duration_ms));
+                                ui.label(item.fingerprint.as_deref().unwrap_or("—"));
+                                ui.label(&item.url);
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
+    }
+}
+
 fn headers_grid(ui: &mut egui::Ui, id: &str, headers: &[(String, String)]) {
     if headers.is_empty() {
         ui.label("No headers recorded.");
@@ -298,13 +370,16 @@ fn headers_grid(ui: &mut egui::Ui, id: &str, headers: &[(String, String)]) {
     egui::ScrollArea::horizontal()
         .id_salt((id, "scroll"))
         .show(ui, |ui| {
-            egui::Grid::new(id).striped(true).spacing([24.0, 8.0]).show(ui, |ui| {
-                for (name, value) in headers {
-                    ui.label(RichText::new(name).color(theme::ACCENT));
-                    ui.label(value);
-                    ui.end_row();
-                }
-            });
+            egui::Grid::new(id)
+                .striped(true)
+                .spacing([24.0, 8.0])
+                .show(ui, |ui| {
+                    for (name, value) in headers {
+                        ui.label(RichText::new(name).color(theme::ACCENT));
+                        ui.label(value);
+                        ui.end_row();
+                    }
+                });
         });
 }
 
@@ -312,20 +387,25 @@ fn body_preview(ui: &mut egui::Ui, title: &str, id: &str, body: &[u8], truncated
     ui.add_space(16.0);
     ui.label(RichText::new(title).size(19.0).strong());
     ui.label(
-        RichText::new("Up to 16 KiB, shown as text. Binary or compressed data may not be readable.")
-            .color(theme::MUTED),
+        RichText::new(
+            "Up to 1 MiB captured, the first 64 KiB shown as text. Binary or compressed data may not be readable.",
+        )
+        .color(theme::MUTED),
     );
     if body.is_empty() {
         ui.label("No body captured.");
         return;
     }
     egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
-        ui.monospace(String::from_utf8_lossy(body));
+        ui.monospace(String::from_utf8_lossy(&body[..body.len().min(PREVIEW_BYTES)]));
     });
-    if truncated {
+    if truncated || body.len() > PREVIEW_BYTES {
         ui.label(RichText::new("Body preview truncated.").color(theme::MUTED));
     }
 }
+
+/// Drawing a megabyte of monospace text every frame is too slow.
+const PREVIEW_BYTES: usize = 64 * 1024;
 
 fn duration_label(milliseconds: Option<u64>) -> String {
     match milliseconds {

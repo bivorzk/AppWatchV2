@@ -1,10 +1,10 @@
 use std::thread;
 
 use crate::{
-    config::{IDLE_THRESHOLD, POLL_INTERVAL},
-    domain::Sample,
-    ports::{Clock, ForegroundProbe, IdleProbe, RunRepository, RunningProbe, SessionRepository},
-    tracker::{RunTracker, Tracker},
+    common::config::{IDLE_THRESHOLD, POLL_INTERVAL},
+    common::domain::Sample,
+    common::ports::{Clock, ForegroundProbe, IdleProbe, RunRepository, RunningProbe, SessionRepository},
+    activity::tracker::{RunTracker, Tracker},
 };
 
 /// Samples the system on a fixed interval and feeds the trackers.
@@ -38,9 +38,11 @@ impl<R: SessionRepository + RunRepository + Send + 'static> Monitor<R> {
     }
 
     pub fn spawn(mut self) -> thread::JoinHandle<()> {
-        thread::spawn(move || loop {
-            self.tick();
-            thread::sleep(POLL_INTERVAL);
+        thread::spawn(move || {
+            loop {
+                self.tick();
+                thread::sleep(POLL_INTERVAL);
+            }
         })
     }
 
@@ -54,7 +56,10 @@ impl<R: SessionRepository + RunRepository + Send + 'static> Monitor<R> {
             eprintln!("tracking failed: {error}");
         }
         let running = self.running.running_apps();
-        if let Err(error) = self.run_tracker.tick(sample.at, &running, &mut self.repository) {
+        if let Err(error) = self
+            .run_tracker
+            .tick(sample.at, &running, &mut self.repository)
+        {
             eprintln!("run tracking failed: {error}");
         }
     }

@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    config::SUSPEND_GAP,
-    domain::{AppName, Sample, SessionId},
-    error::Result,
-    ports::{RunRepository, SessionRepository},
-    units::{Seconds, Timestamp},
+    common::config::SUSPEND_GAP,
+    common::domain::{AppName, Sample, SessionId},
+    common::error::Result,
+    common::ports::{RunRepository, SessionRepository},
+    common::units::{Seconds, Timestamp},
 };
 
 /// Records `at` as the latest tick and returns the time since the previous one,
@@ -50,12 +50,18 @@ impl Tracker {
             }
             _ => {
                 let id = repository.open_session(app, sample.at)?;
-                self.current = Some(OpenSession { id, app: app.clone(), active_seconds: 0 });
+                self.current = Some(OpenSession {
+                    id,
+                    app: app.clone(),
+                    active_seconds: 0,
+                });
             }
         }
 
         match &self.current {
-            Some(session) => repository.update_session(session.id, sample.at, session.active_seconds),
+            Some(session) => {
+                repository.update_session(session.id, sample.at, session.active_seconds)
+            }
             None => Ok(()),
         }
     }
@@ -84,7 +90,9 @@ impl RunTracker {
                 self.open.insert(app.clone(), repository.open_run(app, at)?);
             }
         }
-        self.open.values().try_for_each(|&id| repository.update_run(id, at))
+        self.open
+            .values()
+            .try_for_each(|&id| repository.update_run(id, at))
     }
 }
 
@@ -112,7 +120,11 @@ mod tests {
     }
 
     fn sample(at: Timestamp, app: Option<&str>, idle: bool) -> Sample {
-        Sample { at, app: app.map(AppName::new), idle }
+        Sample {
+            at,
+            app: app.map(AppName::new),
+            idle,
+        }
     }
 
     fn run(samples: &[Sample]) -> Vec<(String, Timestamp, Timestamp, Seconds)> {
@@ -125,32 +137,55 @@ mod tests {
 
     #[test]
     fn accumulates_active_time_in_one_session() {
-        let rows = run(&[sample(0, Some("a"), false), sample(1, Some("a"), false), sample(2, Some("a"), false)]);
+        let rows = run(&[
+            sample(0, Some("a"), false),
+            sample(1, Some("a"), false),
+            sample(2, Some("a"), false),
+        ]);
         assert_eq!(rows, [("a".into(), 0, 2, 2)]);
     }
 
     #[test]
     fn switching_apps_starts_a_new_session() {
-        let rows = run(&[sample(0, Some("a"), false), sample(1, Some("a"), false), sample(2, Some("b"), false)]);
+        let rows = run(&[
+            sample(0, Some("a"), false),
+            sample(1, Some("a"), false),
+            sample(2, Some("b"), false),
+        ]);
         assert_eq!(rows, [("a".into(), 0, 1, 1), ("b".into(), 2, 2, 0)]);
     }
 
     #[test]
     fn idle_time_is_not_active() {
-        let rows = run(&[sample(0, Some("a"), false), sample(1, Some("a"), true), sample(2, Some("a"), false)]);
+        let rows = run(&[
+            sample(0, Some("a"), false),
+            sample(1, Some("a"), true),
+            sample(2, Some("a"), false),
+        ]);
         assert_eq!(rows, [("a".into(), 0, 2, 1)]);
     }
 
     #[test]
     fn suspend_gap_closes_the_session() {
         let resume = 1 + SUSPEND_GAP + 1; // one tick after the last sample at t=1
-        let rows = run(&[sample(0, Some("a"), false), sample(1, Some("a"), false), sample(resume, Some("a"), false)]);
-        assert_eq!(rows, [("a".into(), 0, 1, 1), ("a".into(), resume, resume, 0)]);
+        let rows = run(&[
+            sample(0, Some("a"), false),
+            sample(1, Some("a"), false),
+            sample(resume, Some("a"), false),
+        ]);
+        assert_eq!(
+            rows,
+            [("a".into(), 0, 1, 1), ("a".into(), resume, resume, 0)]
+        );
     }
 
     #[test]
     fn no_foreground_window_closes_the_session() {
-        let rows = run(&[sample(0, Some("a"), false), sample(1, None, false), sample(2, Some("a"), false)]);
+        let rows = run(&[
+            sample(0, Some("a"), false),
+            sample(1, None, false),
+            sample(2, Some("a"), false),
+        ]);
         assert_eq!(rows, [("a".into(), 0, 0, 0), ("a".into(), 2, 2, 0)]);
     }
 

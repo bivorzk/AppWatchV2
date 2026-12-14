@@ -1,12 +1,12 @@
 //! Interfaces the core depends on; Windows and SQLite implement them.
-use std::{collections::HashSet, sync::mpsc::RecvTimeoutError, time::Duration};
+use std::{collections::HashSet, sync::{Arc, mpsc::RecvTimeoutError}, time::Duration};
 
 use crate::{
-    domain::{AppName, AppStats, BootEvent, Session, SessionId},
-    error::Result,
-    network::{AppTraffic, FlowKey, Packet},
-    traffic::{TrafficDelta, TrafficSnapshot},
-    units::{Seconds, Timestamp},
+    common::domain::{AppCrash, AppName, AppStats, BootEvent, RequestMetadata, Session, SessionId},
+    common::error::Result,
+    traffic::network::{AppTraffic, FlowKey, Packet, ProcessOwner},
+    traffic::{ConnectionRecord, TrafficDelta, TrafficSnapshot},
+    common::units::{Seconds, Timestamp},
 };
 
 pub trait ForegroundProbe {
@@ -37,17 +37,26 @@ pub trait RunRepository {
     fn update_run(&mut self, id: SessionId, end: Timestamp) -> Result<()>;
 }
 
+/// Lets the UI keep running with its window hidden.
+pub trait WindowControl {
+    fn hide(&self);
+    /// True once the user chose Quit, so closing the window should really exit.
+    fn quit_requested(&self) -> bool;
+}
+
 pub trait PacketSource {
     fn recv_timeout(&self, timeout: Duration) -> std::result::Result<Packet, RecvTimeoutError>;
 }
 
 pub trait SocketOwners {
-    /// The app owning the local end of `flow`, if the OS still knows it.
-    fn owner(&self, flow: &FlowKey) -> Option<AppName>;
+    /// The process owning the local end of `flow`, if the OS still knows it.
+    fn process_owner(&self, flow: &FlowKey) -> Option<ProcessOwner>;
 }
 
 pub trait TrafficRepository {
     fn add_traffic(&mut self, deltas: &[TrafficDelta]) -> Result<()>;
+    /// Inserts or replaces connection rows; records carry absolute totals, so retries are safe.
+    fn save_connections(&mut self, records: &[ConnectionRecord]) -> Result<()>;
 }
 
 pub trait TrafficView {
@@ -64,7 +73,23 @@ pub trait StatsRepository {
     fn running_between(&self, start: Timestamp, end: Timestamp) -> Result<Vec<(AppName, Seconds)>>;
 }
 
+pub trait AppCrashSource {
+    /// Application crashes newer than `since`, newest first.
+    fn crashes_since(&self, since: Timestamp) -> Result<Vec<AppCrash>>;
+}
+
 pub trait BootEventSource {
     /// Events newer than `since`, newest first.
     fn events_since(&self, since: Timestamp) -> Result<Vec<BootEvent>>;
 }
+
+pub trait RequestRepository {
+    /// Inserts a request, or updates its outcome when `(session, id)` is already stored.
+    fn save_request(&mut self, session: &str, item: &RequestMetadata) -> Result<()>;
+    /// The most recently started saved requests across all sessions, newest first.
+    fn recent_requests(&mut self, limit: usize) -> Result<Vec<RequestMetadata>>;
+}
+
+/// Opens a repository on the thread that will use it.
+pub type RequestStoreFactory =
+    Arc<dyn Fn() -> Result<Box<dyn RequestRepository>> + Send + Sync + 'static>;

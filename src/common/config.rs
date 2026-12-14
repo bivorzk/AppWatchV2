@@ -1,6 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
-use crate::units::{SECONDS_PER_DAY, SECONDS_PER_MINUTE, Seconds};
+use crate::common::units::{SECONDS_PER_DAY, SECONDS_PER_MINUTE, Seconds};
 
 pub const APP_TITLE: &str = "AppWatch v2";
 const DATA_DIR_NAME: &str = "AppWatch";
@@ -31,6 +31,8 @@ pub const TRAFFIC_FLUSH_INTERVAL: Seconds = 10;
 /// Traffic history is stored in buckets of this length.
 pub const TRAFFIC_BUCKET: Seconds = SECONDS_PER_MINUTE;
 pub const MAX_LISTED_CONNECTIONS: usize = 200;
+/// Connection records kept in memory while storage is failing; the oldest are dropped first.
+pub const MAX_PENDING_CONNECTION_RECORDS: usize = 10_000;
 
 pub const TIMELINE_WINDOW: Seconds = SECONDS_PER_DAY;
 pub const STATS_WINDOW: Seconds = 7 * SECONDS_PER_DAY;

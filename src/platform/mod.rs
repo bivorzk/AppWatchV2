@@ -1,16 +1,23 @@
+mod app_crashes;
 mod boot_log;
 mod capture;
+mod event_log;
 mod foreground;
 mod idle;
 mod process;
 mod process_icon;
+mod process_list;
 mod running;
 mod sockets;
+mod tray;
 
+pub use app_crashes::EventLogAppCrashes;
 pub use boot_log::EventLogBootEvents;
 pub use capture::WinDivertCapture;
 pub use foreground::WindowsForeground;
 pub use idle::WindowsIdle;
 pub use process_icon::{ICON_SIZE, process_icon};
+pub use process_list::{ProcessEntry, running_processes};
 pub use running::WindowsRunning;
 pub use sockets::IpHelperSocketOwners;
+pub use tray::Tray;

@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use crate::{domain::AppName, units::Timestamp};
+use crate::{common::domain::AppName, common::units::Timestamp};
 
 pub type Bytes = i64;
 
@@ -41,14 +41,33 @@ pub struct Packet {
     pub flow: FlowKey,
     pub direction: Direction,
     pub size: Bytes,
-    /// TCP FIN or RST.
-    pub ends_flow: bool,
+}
+
+impl Packet {
+    /// `(sent, received)` bytes this packet contributes.
+    pub fn volume(&self) -> (Bytes, Bytes) {
+        match self.direction {
+            Direction::Outbound => (self.size, 0),
+            Direction::Inbound => (0, self.size),
+        }
+    }
+}
+
+pub type ProcessId = u32;
+
+/// The process that owns a socket, and the app name derived from its executable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessOwner {
+    pub pid: ProcessId,
+    pub app: AppName,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Connection {
     /// `None` while the owning process is unknown.
     pub app: Option<AppName>,
+    /// Same lifetime as `app`: set together once the socket owner is found.
+    pub pid: Option<ProcessId>,
     pub flow: FlowKey,
     pub sent: Bytes,
     pub received: Bytes,

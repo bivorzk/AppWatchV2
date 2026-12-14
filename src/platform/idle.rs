@@ -5,13 +5,16 @@ use windows::Win32::{
     UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
 };
 
-use crate::ports::IdleProbe;
+use crate::common::ports::IdleProbe;
 
 pub struct WindowsIdle;
 
 impl IdleProbe for WindowsIdle {
     fn idle_for(&self) -> Duration {
-        let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        let mut info = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
         if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
             return Duration::ZERO;
         }

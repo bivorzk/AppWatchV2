@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::units::{Seconds, Timestamp};
+use crate::common::units::{Seconds, Timestamp};
 
 pub type SessionId = i64;
 
@@ -55,6 +55,13 @@ pub struct AppStats {
     pub last_used: Timestamp,
 }
 
+/// An application that Windows reported as crashed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppCrash {
+    pub at: Timestamp,
+    pub app: AppName,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootEventKind {
     Start,
@@ -68,4 +75,17 @@ pub enum BootEventKind {
 pub struct BootEvent {
     pub at: Timestamp,
     pub kind: BootEventKind,
+}
+
+/// What is kept about one inspected request; headers and bodies stay in memory.
+#[derive(Clone, Debug)]
+pub struct RequestMetadata {
+    pub id: u64,
+    pub at: i64,
+    pub process: String,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub duration_ms: Option<u64>,
+    pub fingerprint: Option<String>,
 }

@@ -1,6 +1,9 @@
 use chrono::{DateTime, Local};
 
-use crate::{network::Bytes, units::{SECONDS_PER_HOUR, SECONDS_PER_MINUTE, Seconds, Timestamp}};
+use crate::{
+    traffic::network::Bytes,
+    common::units::{SECONDS_PER_HOUR, SECONDS_PER_MINUTE, Seconds, Timestamp},
+};
 
 pub fn duration(seconds: Seconds) -> String {
     let hours = seconds / SECONDS_PER_HOUR;
@@ -22,12 +25,20 @@ pub fn bytes(count: Bytes) -> String {
         value /= BYTE_UNIT_STEP;
         unit += 1;
     }
-    if unit == 0 { format!("{count} B") } else { format!("{value:.1} {}", BYTE_UNITS[unit]) }
+    if unit == 0 {
+        format!("{count} B")
+    } else {
+        format!("{value:.1} {}", BYTE_UNITS[unit])
+    }
 }
 
 pub fn local_time(timestamp: Timestamp) -> String {
     DateTime::from_timestamp(timestamp, 0)
-        .map(|utc| utc.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+        .map(|utc| {
+            utc.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 
@@ -39,7 +50,10 @@ mod tests {
     fn formats_durations_at_each_scale() {
         assert_eq!(duration(42), "42s");
         assert_eq!(duration(5 * SECONDS_PER_MINUTE + 3), "5m");
-        assert_eq!(duration(2 * SECONDS_PER_HOUR + 5 * SECONDS_PER_MINUTE), "2h 05m");
+        assert_eq!(
+            duration(2 * SECONDS_PER_HOUR + 5 * SECONDS_PER_MINUTE),
+            "2h 05m"
+        );
     }
 
     #[test]

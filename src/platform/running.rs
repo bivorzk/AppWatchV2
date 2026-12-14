@@ -3,13 +3,15 @@ use std::collections::HashSet;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM},
-        UI::WindowsAndMessaging::{EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible},
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+        },
     },
     core::BOOL,
 };
 
 use super::process;
-use crate::{domain::AppName, ports::RunningProbe};
+use crate::{common::domain::AppName, common::ports::RunningProbe};
 
 /// shortcut: "running" means owning a visible, titled window, so tray-only apps are missed;
 /// upgrade to a process snapshot plus an allowlist if that matters.

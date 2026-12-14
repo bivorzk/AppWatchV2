@@ -1,7 +1,9 @@
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::process;
-use crate::{domain::AppName, ports::ForegroundProbe};
+use crate::{common::domain::AppName, common::ports::ForegroundProbe};
+
+const PROTECTED_APP: &str = "(protected)";
 
 pub struct WindowsForeground;
 
@@ -13,6 +15,7 @@ impl ForegroundProbe for WindowsForeground {
         }
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-        process::app_name(pid)
+        // A window we cannot inspect (e.g. elevated) is still time spent, not a gap.
+        Some(process::app_name(pid).unwrap_or_else(|| AppName::new(PROTECTED_APP)))
     }
 }

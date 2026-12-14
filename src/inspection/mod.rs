@@ -1,3 +1,7 @@
+pub(crate) mod history;
+pub(crate) mod launch;
+pub(crate) mod trust;
+
 use std::{
     collections::{HashMap, VecDeque},
     fs,
@@ -11,10 +15,13 @@ use std::{
 use http_body_util::BodyExt;
 
 use crate::{
-    inspection_history::{History, Metadata},
-    network::{FlowKey, Protocol},
+    inspection::history::History,
+    traffic::network::{FlowKey, Protocol},
     platform::IpHelperSocketOwners,
-    ports::SocketOwners,
+    common::{
+        domain::RequestMetadata,
+        ports::{RequestStoreFactory, SocketOwners},
+    },
 };
 use hudsucker::{
     Body, HttpContext, HttpHandler, Proxy, RequestOrResponse,
@@ -35,7 +42,10 @@ use windows::{
 };
 
 const MAX_REQUESTS: usize = 500;
-const MAX_BODY_BYTES: usize = 16 * 1024;
+/// Per body; V1 allowed 16 MiB, but 500 entries of that would be gigabytes.
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Body bytes kept across all listed requests; the oldest requests go first.
+const MAX_TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const ADDRESS: &str = "127.0.0.1:8888";
 
 #[derive(Clone, Debug)]
@@ -59,6 +69,9 @@ pub struct Entry {
     started: Instant,
     pub ja4: Option<String>,
     pub ja4_outlier: bool,
+    /// The client socket that reached the proxy, and the process that owns it.
+    pub client: SocketAddr,
+    pub pid: Option<u32>,
 }
 
 #[derive(Default)]
@@ -74,12 +87,21 @@ pub struct State {
 
 #[derive(Clone, Default)]
 pub struct Inspection {
+    /// Opens the request store; without one, requests are kept in memory only.
+    request_store: Option<RequestStoreFactory>,
     pub state: Arc<Mutex<State>>,
     stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     history: Arc<Mutex<Option<History>>>,
 }
 
 impl Inspection {
+    pub fn new(request_store: RequestStoreFactory) -> Self {
+        Self {
+            request_store: Some(request_store),
+            ..Self::default()
+        }
+    }
+
     pub fn start(&self, directory: PathBuf) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.running {
@@ -91,22 +113,17 @@ impl Inspection {
             .unwrap_or_else(|e| e.into_inner())
             .is_none()
         {
-            match crate::config::database_path() {
-                Ok(path) => {
-                    let state = Arc::downgrade(&self.state);
-                    let history = History::start(path, move |message| {
-                        if let Some(state) = state.upgrade() {
-                            state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .history_error = Some(message);
-                        }
-                    });
-                    *self.history.lock().unwrap_or_else(|e| e.into_inner()) = Some(history);
-                }
-                Err(error) => {
-                    state.history_error = Some(format!("Could not open request history: {error}"))
-                }
+            if let Some(open) = self.request_store.clone() {
+                let state = Arc::downgrade(&self.state);
+                let history = History::start(open, move |message| {
+                    if let Some(state) = state.upgrade() {
+                        state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .history_error = Some(message);
+                    }
+                });
+                *self.history.lock().unwrap_or_else(|e| e.into_inner()) = Some(history);
             }
         }
         state.running = true;
@@ -130,7 +147,28 @@ impl Inspection {
         }
     }
 
-    fn save_metadata(&self, metadata: Metadata) {
+    /// Remove the in-memory request list without changing saved metadata.
+    pub fn clear_requests(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .clear();
+    }
+
+    /// Ask the persistence worker to finish records queued before shutdown.
+    pub fn flush_history(&self) -> Result<(), &'static str> {
+        let history = self
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        history.map_or(Ok(()), |history| {
+            history.flush(std::time::Duration::from_secs(5))
+        })
+    }
+
+    fn save_metadata(&self, metadata: RequestMetadata) {
         let history = self
             .history
             .lock()
@@ -147,7 +185,7 @@ impl Inspection {
     }
 }
 
-impl From<&Entry> for Metadata {
+impl From<&Entry> for RequestMetadata {
     fn from(entry: &Entry) -> Self {
         Self {
             id: entry.id,
@@ -299,6 +337,13 @@ fn capture_headers(map: &hudsucker::hyper::header::HeaderMap) -> Vec<(String, St
         .collect()
 }
 
+fn stored_body_bytes(entries: &VecDeque<Entry>) -> usize {
+    entries
+        .iter()
+        .map(|entry| entry.body.len() + entry.response_body.len())
+        .sum()
+}
+
 /// Appends a body chunk up to `MAX_BODY_BYTES`, flagging anything dropped.
 fn capture_chunk(body: &mut Vec<u8>, truncated: &mut bool, data: &[u8]) {
     let remaining = MAX_BODY_BYTES.saturating_sub(body.len());
@@ -324,7 +369,7 @@ fn finish(shared: &Inspection, id: u64) {
         entry.duration_ms.get_or_insert_with(|| {
             u64::try_from(entry.started.elapsed().as_millis()).unwrap_or(u64::MAX)
         });
-        Some(Metadata::from(&*entry))
+        Some(RequestMetadata::from(&*entry))
     } else {
         None
     };
@@ -348,16 +393,17 @@ fn is_discord_gateway(sni: Option<&str>) -> bool {
     sni.is_some_and(|host| host.starts_with("gateway") && host.ends_with(".discord.gg"))
 }
 
-fn process_for_client(client: SocketAddr) -> String {
+/// The process owning a client socket, or a `socket:<port>` placeholder name when unknown.
+fn process_for_client(client: SocketAddr) -> (String, Option<u32>) {
     let flow = FlowKey {
         protocol: Protocol::Tcp,
         local: client,
         remote: ADDRESS.parse().expect("proxy address is valid"),
     };
-    IpHelperSocketOwners::default()
-        .owner(&flow)
-        .map(|app| app.to_string())
-        .unwrap_or_else(|| format!("socket:{}", client.port()))
+    match IpHelperSocketOwners::default().process_owner(&flow) {
+        Some(owner) => (owner.app.to_string(), Some(owner.pid)),
+        None => (format!("socket:{}", client.port()), None),
+    }
 }
 
 impl HttpHandler for Handler {
@@ -365,9 +411,12 @@ impl HttpHandler for Handler {
         self.tls = true;
         self.ja4 = ja4::parse_ja4(record, false).map(|result| result.to_string());
         if let Some(ja4) = &self.ja4 {
-            let process = process_for_client(ctx.client_addr);
+            let (process, _) = process_for_client(ctx.client_addr);
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.ja4_baselines.entry(process).or_insert_with(|| ja4.clone());
+            state
+                .ja4_baselines
+                .entry(process)
+                .or_insert_with(|| ja4.clone());
         }
     }
 
@@ -392,11 +441,13 @@ impl HttpHandler for Handler {
         let id = state.next_id;
         self.id = Some(id);
         let headers = capture_headers(req.headers());
-        if state.entries.len() >= MAX_REQUESTS {
-            state.entries.pop_front();
+        while state.entries.len() >= MAX_REQUESTS || stored_body_bytes(&state.entries) > MAX_TOTAL_BODY_BYTES {
+            if state.entries.pop_front().is_none() {
+                break;
+            }
         }
         let ja4 = self.ja4.clone();
-        let process = process_for_client(ctx.client_addr);
+        let (process, pid) = process_for_client(ctx.client_addr);
         let ja4_outlier = ja4
             .as_ref()
             .zip(state.ja4_baselines.get(&process))
@@ -420,8 +471,10 @@ impl HttpHandler for Handler {
             started: Instant::now(),
             ja4,
             ja4_outlier,
+            client: ctx.client_addr,
+            pid,
         });
-        let metadata = state.entries.back().map(Metadata::from);
+        let metadata = state.entries.back().map(RequestMetadata::from);
         drop(state);
         if let Some(metadata) = metadata {
             self.shared.save_metadata(metadata);
@@ -501,6 +554,42 @@ impl HttpHandler for Handler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn request_presentation_loads_details_only_for_selected_entry() {
+        use super::*;
+        let inspection = Inspection::default();
+        inspection.state.lock().unwrap().entries.push_back(Entry {
+            id: 7,
+            at: 1,
+            method: "POST".into(),
+            process: "browser".into(),
+            url: "http://example.test/".into(),
+            headers: vec![("x-test".into(), "yes".into())],
+            response_headers: Vec::new(),
+            status: Some(200),
+            websocket: false,
+            tls: false,
+            body: b"request body".to_vec(),
+            body_truncated: false,
+            response_body: b"reply".to_vec(),
+            response_body_truncated: false,
+            duration_ms: Some(4),
+            started: Instant::now(),
+            ja4: None,
+            ja4_outlier: false,
+            client: "127.0.0.1:50000".parse().unwrap(),
+            pid: Some(42),
+        });
+        let snapshot = crate::presentation::requests::snapshot(&inspection);
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].id, 7);
+        assert!(crate::presentation::requests::selected_entry(&inspection, Some(8)).is_none());
+        let detail = crate::presentation::requests::selected_entry(&inspection, Some(7)).unwrap();
+        assert_eq!(detail.body, b"request body");
+        assert_eq!(detail.response_body, b"reply");
+        inspection.clear_requests();
+        assert!(crate::presentation::requests::selected_entry(&inspection, Some(7)).is_none());
+    }
     use super::*;
     use hudsucker::{
         futures::{SinkExt, StreamExt},
@@ -990,9 +1079,10 @@ mod tests {
             Arc::new(config)
         };
         let upstream = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(
-                Arc::unwrap_or_clone(client(roots(upstream_cert.clone()), &[])),
-            )
+            .with_tls_config(Arc::unwrap_or_clone(client(
+                roots(upstream_cert.clone()),
+                &[],
+            )))
             .https_or_http()
             .enable_http1()
             .build();
@@ -1001,7 +1091,11 @@ mod tests {
         let shared = Inspection::default();
         let proxy = Proxy::builder()
             .with_listener(listener)
-            .with_ca(RcgenAuthority::new(issuer, 8, aws_lc_rs::default_provider()))
+            .with_ca(RcgenAuthority::new(
+                issuer,
+                8,
+                aws_lc_rs::default_provider(),
+            ))
             .with_http_connector(upstream)
             .with_http_handler(Handler {
                 shared: shared.clone(),
@@ -1024,7 +1118,9 @@ mod tests {
                     let mut socket = acceptor.accept(socket).await.unwrap();
                     let _ = socket.read(&mut [0; 4096]).await.unwrap();
                     socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                        )
                         .await
                         .unwrap();
                     let _ = socket.shutdown().await;
@@ -1053,19 +1149,28 @@ mod tests {
                 .connect(ServerName::try_from(sni).unwrap(), socket)
                 .await
                 .unwrap();
-            tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost:{tls_port}\r\nConnection: close\r\n\r\n").as_bytes())
-                .await
-                .unwrap();
+            tls.write_all(
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost:{tls_port}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
             let mut response = Vec::new();
             let _ = tls.read_to_end(&mut response).await;
             assert!(String::from_utf8_lossy(&response).contains("200 OK"));
             expected
         };
-        let proxy_roots = || {
-            roots(CertificateDer::from_pem_slice(&fs::read(&cert_path).unwrap()).unwrap())
-        };
+        let proxy_roots =
+            || roots(CertificateDer::from_pem_slice(&fs::read(&cert_path).unwrap()).unwrap());
         let plain = get("localhost", client(proxy_roots(), &[]), "/plain-hello").await;
-        let alpn = get("localhost", client(proxy_roots(), &[b"http/1.1"]), "/alpn-hello").await;
+        let alpn = get(
+            "localhost",
+            client(proxy_roots(), &[b"http/1.1"]),
+            "/alpn-hello",
+        )
+        .await;
         assert!(plain.starts_with("t13d") && alpn.starts_with("t13d") && alpn.contains("h1"));
         assert_ne!(plain, alpn);
         wait_for_duration(&shared, "/alpn-hello").await;
@@ -1106,7 +1211,12 @@ mod tests {
 
         // Discord gateway SNI: the client verifies the upstream cert itself, not the proxy CA.
         let before = shared.state.lock().unwrap().entries.len();
-        get("gateway.discord.gg", client(roots(upstream_cert), &[]), "/gateway").await;
+        get(
+            "gateway.discord.gg",
+            client(roots(upstream_cert), &[]),
+            "/gateway",
+        )
+        .await;
         assert_eq!(shared.state.lock().unwrap().entries.len(), before);
 
         server_task.abort();

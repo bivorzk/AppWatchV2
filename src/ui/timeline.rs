@@ -1,12 +1,11 @@
-use std::collections::HashMap;
-
 use eframe::egui::{self, Rect, RichText, Sense, Vec2, pos2};
 
 use super::{apps, theme};
 use crate::{
-    config::{MAX_TIMELINE_LANES, TIMELINE_WINDOW},
-    domain::{AppName, Session},
-    units::Timestamp,
+    common::config::TIMELINE_WINDOW,
+    common::domain::Session,
+    presentation::timeline::busiest_apps,
+    common::units::Timestamp,
 };
 
 const LABEL_WIDTH: f32 = 160.0;
@@ -69,17 +68,4 @@ pub fn show(ui: &mut egui::Ui, sessions: &[Session], now: Timestamp) {
 fn x_at(lane: Rect, timestamp: Timestamp, window_start: Timestamp) -> f32 {
     let fraction = (timestamp - window_start) as f32 / TIMELINE_WINDOW as f32;
     lane.left() + lane.width() * fraction.clamp(0.0, 1.0)
-}
-
-fn busiest_apps(sessions: &[Session]) -> Vec<AppName> {
-    let mut totals: HashMap<&AppName, i64> = HashMap::new();
-    for session in sessions {
-        *totals.entry(&session.app).or_default() += session.active_seconds;
-    }
-    let mut apps: Vec<_> = totals.into_iter().collect();
-    apps.sort_by_key(|&(_, total)| std::cmp::Reverse(total));
-    apps.into_iter()
-        .take(MAX_TIMELINE_LANES)
-        .map(|(app, _)| app.clone())
-        .collect()
 }

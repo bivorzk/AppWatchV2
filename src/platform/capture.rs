@@ -1,9 +1,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    os::windows::process::CommandExt,
-    process::Command,
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError},
     thread,
     time::{Duration, Instant},
 };
@@ -12,11 +10,11 @@ use etherparse::{InternetSlice, SlicedPacket, TransportSlice};
 use windivert::prelude::{WinDivert, WinDivertError, WinDivertFlags, WinDivertOpenError};
 
 use crate::{
-    clock::SystemClock,
-    config::CONNECTION_INACTIVITY,
-    error::{Error, Result},
-    network::{Direction, FlowKey, Packet, Protocol},
-    ports::{Clock, PacketSource},
+    common::clock::SystemClock,
+    common::config::CONNECTION_INACTIVITY,
+    common::error::{Error, Result},
+    traffic::network::{Direction, FlowKey, Packet, Protocol},
+    common::ports::{Clock, PacketSource},
 };
 
 const CAPTURE_FILTER: &str = "(tcp or udp)";
@@ -25,8 +23,8 @@ const MAX_PACKET_SIZE: usize = u16::MAX as usize;
 /// QUIC long headers set both the header-form and the fixed bit.
 const QUIC_LONG_HEADER_MASK: u8 = 0b1100_0000;
 const MAX_QUIC_FLOWS: usize = 4096;
-/// Keeps `sc.exe` from flashing a console window.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Packets buffered between the capture thread and the traffic worker.
+const QUEUE_CAPACITY: usize = 65_536;
 
 /// Sniffs TCP and UDP packets with WinDivert. Requires administrator rights.
 pub struct WinDivertCapture {
@@ -35,21 +33,14 @@ pub struct WinDivertCapture {
 
 impl WinDivertCapture {
     pub fn start() -> Result<Self> {
-        let open = || WinDivert::network(CAPTURE_FILTER, CAPTURE_PRIORITY, WinDivertFlags::new().set_sniff());
-        let handle = match open() {
-            // A leftover driver registration without its .sys file blocks opening; remove it and retry.
-            Err(WinDivertError::Open(WinDivertOpenError::MissingSYS)) => {
-                Command::new("sc.exe")
-                    .args(["delete", "WinDivert"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status()?;
-                open()
-            }
-            result => result,
-        }
-        .map_err(|error| Error::Capture(error.to_string()))?;
+        let handle = WinDivert::network(
+            CAPTURE_FILTER,
+            CAPTURE_PRIORITY,
+            WinDivertFlags::new().set_sniff(),
+        )
+        .map_err(|error| Error::Capture(describe_open_error(error)))?;
 
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
         thread::spawn(move || {
             let mut buffer = vec![0_u8; MAX_PACKET_SIZE];
             let mut quic_flows = QuicFlows::default();
@@ -64,7 +55,10 @@ impl WinDivertCapture {
                 let outbound = packet.address.outbound();
                 if let Some(mut packet) = parse_packet(packet.data.as_ref(), outbound) {
                     quic_flows.classify(&mut packet);
-                    if sender.send(packet).is_err() { break; }
+                    // A full queue means the worker is behind: drop the packet instead of growing memory.
+                    if let Err(TrySendError::Disconnected(_)) = sender.try_send(packet) {
+                        break;
+                    }
                 }
             }
         });
@@ -78,27 +72,50 @@ impl PacketSource for WinDivertCapture {
     }
 }
 
+fn describe_open_error(error: WinDivertError) -> String {
+    match error {
+        // Left over from an older build or install; we do not delete it because the name is shared.
+        WinDivertError::Open(WinDivertOpenError::MissingSYS) => format!(
+            "{error}. A stale WinDivert service is registered; if it is not used by another program,              remove it with `sc delete WinDivert` in an administrator prompt."
+        ),
+        other => other.to_string(),
+    }
+}
+
 fn parse_packet(data: &[u8], outbound: bool) -> Option<Packet> {
     let packet = SlicedPacket::from_ip(data).ok()?;
     let (source_ip, destination_ip) = match packet.ip? {
-        InternetSlice::Ipv4(header, _) => {
-            (IpAddr::V4(Ipv4Addr::from(header.source())), IpAddr::V4(Ipv4Addr::from(header.destination())))
-        }
-        InternetSlice::Ipv6(header, _) => {
-            (IpAddr::V6(Ipv6Addr::from(header.source())), IpAddr::V6(Ipv6Addr::from(header.destination())))
-        }
+        InternetSlice::Ipv4(header, _) => (
+            IpAddr::V4(Ipv4Addr::from(header.source())),
+            IpAddr::V4(Ipv4Addr::from(header.destination())),
+        ),
+        InternetSlice::Ipv6(header, _) => (
+            IpAddr::V6(Ipv6Addr::from(header.source())),
+            IpAddr::V6(Ipv6Addr::from(header.destination())),
+        ),
     };
-    let (source_port, destination_port, protocol, ends_flow) = match packet.transport? {
-        TransportSlice::Tcp(header) => {
-            (header.source_port(), header.destination_port(), Protocol::Tcp, header.fin() || header.rst())
-        }
-        TransportSlice::Udp(header) => {
-            (header.source_port(), header.destination_port(), classify_udp(packet.payload, header.source_port(), header.destination_port()), false)
-        }
+    let (source_port, destination_port, protocol) = match packet.transport? {
+        TransportSlice::Tcp(header) => (
+            header.source_port(),
+            header.destination_port(),
+            Protocol::Tcp,
+        ),
+        TransportSlice::Udp(header) => (
+            header.source_port(),
+            header.destination_port(),
+            classify_udp(
+                packet.payload,
+                header.source_port(),
+                header.destination_port(),
+            ),
+        ),
         _ => return None,
     };
 
-    let (source, destination) = (SocketAddr::new(source_ip, source_port), SocketAddr::new(destination_ip, destination_port));
+    let (source, destination) = (
+        SocketAddr::new(source_ip, source_port),
+        SocketAddr::new(destination_ip, destination_port),
+    );
     let (direction, local, remote) = if outbound {
         (Direction::Outbound, source, destination)
     } else {
@@ -106,10 +123,13 @@ fn parse_packet(data: &[u8], outbound: bool) -> Option<Packet> {
     };
     Some(Packet {
         at: SystemClock.now(),
-        flow: FlowKey { protocol, local, remote },
+        flow: FlowKey {
+            protocol,
+            local,
+            remote,
+        },
         direction,
         size: data.len() as i64,
-        ends_flow,
     })
 }
 
@@ -202,7 +222,10 @@ mod tests {
 
     #[test]
     fn outbound_tcp_packet_has_local_source_and_remote_destination() {
-        let bytes = build!(PacketBuilder::ipv4([192, 168, 1, 10], [1, 1, 1, 1], 64).tcp(50_000, 443, 1, 1), b"hello");
+        let bytes = build!(
+            PacketBuilder::ipv4([192, 168, 1, 10], [1, 1, 1, 1], 64).tcp(50_000, 443, 1, 1),
+            b"hello"
+        );
         let packet = parse_packet(&bytes, true).unwrap();
         assert_eq!(packet.flow.protocol, Protocol::Tcp);
         assert_eq!(packet.direction, Direction::Outbound);
@@ -213,7 +236,10 @@ mod tests {
 
     #[test]
     fn inbound_packet_swaps_local_and_remote() {
-        let bytes = build!(PacketBuilder::ipv4([1, 1, 1, 1], [192, 168, 1, 10], 64).tcp(443, 50_000, 1, 1), b"");
+        let bytes = build!(
+            PacketBuilder::ipv4([1, 1, 1, 1], [192, 168, 1, 10], 64).tcp(443, 50_000, 1, 1),
+            b""
+        );
         let packet = parse_packet(&bytes, false).unwrap();
         assert_eq!(packet.flow.local, "192.168.1.10:50000".parse().unwrap());
         assert_eq!(packet.direction, Direction::Inbound);
@@ -235,8 +261,14 @@ mod tests {
             Protocol::Udp
         );
         assert_eq!(classify_udp(&[0xc0], 50000, 443), Protocol::Udp);
-        assert_eq!(classify_udp(&[0xc0, 0, 0, 0, 1, 0, 0], 50000, 853), Protocol::Quic);
-        assert_eq!(classify_udp(&[0xc0, 0, 0, 0, 1, 0, 0], 50000, 8443), Protocol::Quic);
+        assert_eq!(
+            classify_udp(&[0xc0, 0, 0, 0, 1, 0, 0], 50000, 853),
+            Protocol::Quic
+        );
+        assert_eq!(
+            classify_udp(&[0xc0, 0, 0, 0, 1, 0, 0], 50000, 8443),
+            Protocol::Quic
+        );
     }
 
     #[test]

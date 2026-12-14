@@ -60,18 +60,28 @@ pub fn apply(context: &egui::Context) {
         (egui::TextStyle::Button, BUTTON_SIZE),
         (egui::TextStyle::Heading, HEADING_SIZE),
     ] {
-        style.text_styles.insert(text_style, FontId::new(size, FontFamily::Monospace));
+        style
+            .text_styles
+            .insert(text_style, FontId::new(size, FontFamily::Monospace));
     }
     context.set_style_of(egui::Theme::Dark, style);
 }
 
 /// Uses Consolas when installed; otherwise egui's built-in monospace font stays in place.
 fn install_font(context: &egui::Context) {
-    let Ok(bytes) = std::fs::read(CONSOLAS_PATH) else { return };
+    let Ok(bytes) = std::fs::read(CONSOLAS_PATH) else {
+        return;
+    };
     let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(CONSOLAS_NAME.into(), Arc::new(FontData::from_owned(bytes)));
+    fonts
+        .font_data
+        .insert(CONSOLAS_NAME.into(), Arc::new(FontData::from_owned(bytes)));
     for family in [FontFamily::Monospace, FontFamily::Proportional] {
-        fonts.families.entry(family).or_default().insert(0, CONSOLAS_NAME.into());
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, CONSOLAS_NAME.into());
     }
     context.set_fonts(fonts);
 }

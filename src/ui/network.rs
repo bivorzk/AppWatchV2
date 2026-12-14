@@ -2,226 +2,30 @@ use eframe::egui::{self, RichText};
 
 use super::{apps, format, theme};
 use crate::{
-    config::{CONNECTION_INACTIVITY, MAX_LISTED_CONNECTIONS},
-    inspection::{Entry, Inspection},
-    network::{AppTraffic, Connection, Protocol},
+    common::config::{CONNECTION_INACTIVITY, MAX_LISTED_CONNECTIONS},
+    inspection::Inspection,
+    traffic::network::{AppTraffic, Connection},
+    platform::ProcessEntry,
     traffic::{TrafficSnapshot, UNATTRIBUTED},
 };
 
-#[derive(Clone)]
-struct RequestSummary {
-    at: i64,
-    process: String,
-    method: String,
-    url: String,
-    status: Option<u16>,
-    /// Host part of the request target: the URL authority, or the Host header when the URL has none.
-    host: String,
-    /// The port written on the request, or the default for its scheme.
-    port: Option<u16>,
-    /// Lowercase scheme: the URL's when it carries one, otherwise the connection's.
-    protocol: String,
-    ja4: Option<String>,
-}
+use crate::presentation::processes::{
+    PROCESS_SNAPSHOT_REFRESH, ProcessListRow, connections_for_process, merge_processes,
+    process_matches, traffic_line,
+};
 
-impl From<&Entry> for RequestSummary {
-    fn from(entry: &Entry) -> Self {
-        let (host, port, protocol) = request_target(
-            &entry.url,
-            &entry.headers,
-            entry.websocket,
-            entry.tls,
-        );
-        Self {
-            at: entry.at,
-            process: entry.process.clone(),
-            method: entry.method.clone(),
-            url: entry.url.clone(),
-            status: entry.status,
-            host,
-            port,
-            protocol,
-            ja4: entry.ja4.clone(),
-        }
-    }
-}
-
-/// Host, port and scheme of a captured request: from the URL when it carries an authority,
-/// from the Host header when it does not, and from the connection when neither does.
-fn request_target(
-    url: &str,
-    headers: &[(String, String)],
-    websocket: bool,
-    tls: bool,
-) -> (String, Option<u16>, String) {
-    let scheme = url_scheme(url).unwrap_or_default();
-    let (url_host, url_port) = url_authority(url).map(split_authority).unwrap_or_default();
-    let (header_host, header_port) = header_value(headers, "host")
-        .or_else(|| header_value(headers, ":authority"))
-        .map(|value| split_authority(value.trim()))
-        .unwrap_or_default();
-    let host = if url_host.is_empty() {
-        header_host
-    } else {
-        url_host
-    };
-    let protocol = protocol_for(&scheme, websocket, tls);
-    let port = url_port.or(header_port).or_else(|| default_port(&protocol));
-    (host, port, protocol)
-}
-
-fn url_scheme(url: &str) -> Option<&str> {
-    let (scheme, _) = url.split_once("://")?;
-    let valid = !scheme.is_empty()
-        && scheme.starts_with(|character: char| character.is_ascii_alphabetic())
-        && scheme.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
-        });
-    valid.then_some(scheme)
-}
-
-fn url_authority(url: &str) -> Option<&str> {
-    let (_, rest) = url.split_once("://")?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    (!authority.is_empty()).then_some(authority)
-}
-
-/// Splits `user@host:port`, with bracketed IPv6, into a host and an explicit port.
-fn split_authority(authority: &str) -> (String, Option<u16>) {
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, tail)| tail);
-    if let Some(rest) = host_port.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']').unwrap_or((rest, ""));
-        return (
-            host.to_owned(),
-            tail.strip_prefix(':').and_then(|port| port.parse().ok()),
-        );
-    }
-    match host_port.split_once(':') {
-        Some((host, port)) => (host.to_owned(), port.parse().ok()),
-        None => (host_port.to_owned(), None),
-    }
-}
-
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
-}
-
-/// The scheme of a tunnelled or origin-form request, which carries no URL scheme of its own:
-/// the TLS handshake proves HTTPS, and an upgrade header proves a websocket.
-fn protocol_for(scheme: &str, websocket: bool, tls: bool) -> String {
-    let base = if scheme.is_empty() {
-        if tls { "https" } else { "http" }
-    } else {
-        scheme
-    };
-    let base = base.to_lowercase();
-    if websocket {
-        return match base.as_str() {
-            "https" | "wss" => "wss",
-            _ => "ws",
-        }
-        .to_owned();
-    }
-    base
-}
-
-fn default_port(protocol: &str) -> Option<u16> {
-    match protocol {
-        "http" | "ws" => Some(80),
-        "https" | "wss" => Some(443),
-        _ => None,
-    }
-}
-
-/// Fields the request filter understands, in the order they are offered.
-const FILTER_KEYS: [&str; 8] = [
-    "process", "host", "method", "status", "protocol", "ip", "port", "ja4",
-];
-
-/// Rejects a filter the request list cannot honour, so a typo is reported instead of hiding everything.
-fn validate_filter(filter: &str) -> Result<(), String> {
-    for token in filter
-        .split_whitespace()
-        .filter(|token| token.contains(':'))
-    {
-        let (key, value) = token.split_once(':').unwrap_or_default();
-        if !FILTER_KEYS.contains(&key.to_lowercase().as_str()) {
-            let keys = FILTER_KEYS
-                .iter()
-                .map(|key| format!("{key}:"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!("Unknown filter ‘{key}’. Try {keys}."));
-        }
-        if matches!(key.to_lowercase().as_str(), "status" | "port") && value.parse::<u16>().is_err()
-        {
-            return Err(format!("‘{value}’ is not a valid {key} number."));
-        }
-    }
-    Ok(())
-}
-
-/// Every whitespace-separated term must hold; a term without a field searches the whole request.
-fn matches_filter(entry: &RequestSummary, filter: &str) -> bool {
-    if filter.trim().is_empty() {
-        return true;
-    }
-    let status = entry
-        .status
-        .map_or_else(String::new, |status| status.to_string());
-    let searchable = format!(
-        "{} {} {} {} {} {} {}",
-        entry.process,
-        entry.method,
-        entry.url,
-        entry.host,
-        entry.protocol,
-        status,
-        entry.ja4.as_deref().unwrap_or_default()
-    )
-    .to_lowercase();
-    filter.split_whitespace().all(|token| {
-        let token = token.to_lowercase();
-        let Some((key, value)) = token.split_once(':') else {
-            return searchable.contains(&token);
-        };
-        match key {
-            "process" => entry.process.to_lowercase().contains(value),
-            "host" => entry.host.to_lowercase().contains(value),
-            "method" => entry.method.eq_ignore_ascii_case(value),
-            "status" => entry
-                .status
-                .is_some_and(|status| status.to_string() == value),
-            "protocol" => entry.protocol.contains(value),
-            // Only hosts written as addresses can be matched as addresses.
-            "ip" => {
-                entry.host.parse::<std::net::IpAddr>().is_ok()
-                    && entry.host.to_lowercase().contains(value)
-            }
-            "port" => entry.port.is_some_and(|port| port.to_string() == value),
-            "ja4" => entry
-                .ja4
-                .as_ref()
-                .is_some_and(|ja4| ja4.to_lowercase().contains(value)),
-            _ => false,
-        }
-    })
-}
+use crate::presentation::{
+    network::{connection_kind, protocol_totals},
+    request_filter::{RequestGroups, RequestSummary, group_requests, validate_filter},
+};
 
 pub fn show(
     ui: &mut egui::Ui,
     live: &TrafficSnapshot,
+    running: &[ProcessEntry],
     history: &[AppTraffic],
     inspection: &Inspection,
-    search: &mut String,
-    selected_app: &mut Option<String>,
-    action_message: &mut Option<String>,
+    vm: &mut crate::presentation::network::NetworkViewModel,
 ) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -258,10 +62,35 @@ pub fn show(
                     });
                 ui.add_space(12.0);
             }
+            // Storage trouble, not capture trouble: the packets are still being counted,
+            // so this reads as a warning rather than the capture failure above.
+            if let Some(warning) = &live.history_warning {
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .stroke(egui::Stroke::new(1.0, theme::WARNING))
+                    .corner_radius(6)
+                    .inner_margin(14)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Saved traffic is falling behind")
+                                .strong()
+                                .color(theme::WARNING),
+                        );
+                        ui.label(warning);
+                        ui.label(
+                            RichText::new(
+                                "Live capture continues. Some history may be delayed or lost; \
+                                 see the message above for details.",
+                            )
+                            .color(theme::MUTED),
+                        );
+                    });
+                ui.add_space(12.0);
+            }
             totals(ui, live);
-            application_workspace(ui, live, search, selected_app, action_message);
+            application_workspace(ui, live, &mut vm.search, &mut vm.selected_app, &mut vm.action_message, &mut vm.pending_relaunch);
             let mut dismiss = false;
-            if let Some(message) = action_message.as_deref() {
+            if let Some(message) = vm.action_message.as_deref() {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(message).color(theme::ACCENT));
@@ -269,9 +98,10 @@ pub fn show(
                 });
             }
             if dismiss {
-                *action_message = None;
+                vm.action_message = None;
             }
-            http_activity(ui, inspection, search);
+            process_workspace(ui, live, running, &mut vm.process_search, &mut vm.selected_process);
+            http_activity(ui, inspection, &vm.search, &mut vm.request_filter, &mut vm.request_app);
             saved_traffic(ui, history);
         });
 }
@@ -328,6 +158,7 @@ fn application_workspace(
     search: &mut String,
     selected_app: &mut Option<String>,
     action_message: &mut Option<String>,
+    pending: &mut String,
 ) {
     section(
         ui,
@@ -388,11 +219,12 @@ fn application_workspace(
                         &empty,
                         selected_app,
                         action_message,
+                        pending,
                     );
                     app_detail(&mut columns[1], live, selected_for_detail.as_deref());
                 });
             } else {
-                app_rail(ui, &filtered, &empty, selected_app, action_message);
+                app_rail(ui, &filtered, &empty, selected_app, action_message, pending);
                 ui.add_space(14.0);
                 app_detail(ui, live, selected_for_detail.as_deref());
             }
@@ -412,12 +244,9 @@ fn app_rail(
     empty: &RailEmpty,
     selected: &mut Option<String>,
     action_message: &mut Option<String>,
+    pending: &mut String,
 ) {
     // Relaunching stops a running process, so the choice is confirmed before it is made.
-    let pending_id = egui::Id::new("network_relaunch_pending");
-    let mut pending = ui
-        .data_mut(|data| data.get_temp::<String>(pending_id))
-        .unwrap_or_default();
     egui::ScrollArea::vertical()
         .id_salt("network_app_rail")
         .max_height(280.0)
@@ -461,7 +290,7 @@ fn app_rail(
                             .button(RichText::new("Relaunch through proxy…"))
                             .clicked()
                         {
-                            pending = process.clone();
+                            *pending = process.clone();
                             ui.close();
                         }
                         if ui.button("Copy process name").clicked() {
@@ -505,15 +334,8 @@ fn app_rail(
                 );
                 ui.horizontal(|ui| {
                     if ui.button("Relaunch").clicked() {
-                        *action_message = Some(
-                            match crate::launch::relaunch_application_through_proxy(
-                                &pending,
-                                &format!("http://{}", crate::inspection::ADDRESS),
-                            ) {
-                                Ok(_) => format!("Relaunched {pending} through the proxy."),
-                                Err(error) => error,
-                            },
-                        );
+                        *action_message =
+                            Some(crate::presentation::network::relaunch_application(pending));
                         pending.clear();
                     }
                     if ui.button("Cancel").clicked() {
@@ -522,7 +344,6 @@ fn app_rail(
                 });
             });
     }
-    ui.data_mut(|data| data.insert_temp(pending_id, pending));
 }
 
 fn app_detail(ui: &mut egui::Ui, live: &TrafficSnapshot, selected: Option<&str>) {
@@ -657,59 +478,347 @@ fn app_detail(ui: &mut egui::Ui, live: &TrafficSnapshot, selected: Option<&str>)
             .id_salt("selected_app_connections")
             .max_height(190.0)
             .show(ui, |ui| {
-                table(
-                    ui,
-                    "selected_app_connections_table",
-                    &[
-                        "Protocol",
-                        "Local address",
-                        "Remote address",
-                        "Sent",
-                        "Received",
-                    ],
-                    |ui| {
-                        for connection in connections {
-                            ui.label(
-                                RichText::new(connection_kind(
-                                    &connection.flow.protocol,
-                                    connection.flow.remote.port(),
-                                ))
-                                .color(theme::ACCENT),
-                            );
-                            ui.label(connection.flow.local.to_string());
-                            let remote = connection.flow.remote.to_string();
-                            let response = ui.label(&remote);
-                            response.context_menu(|ui| {
-                                if ui.button("Copy address").clicked() {
-                                    ui.ctx().copy_text(remote.clone());
-                                    ui.close();
-                                }
-                            });
-                            ui.label(format::bytes(connection.sent));
-                            ui.label(format::bytes(connection.received));
-                            ui.end_row();
-                        }
-                    },
-                );
+                flow_table(ui, "selected_app_connections_table", &connections)
             });
     }
 }
 
-fn protocol_summary(ui: &mut egui::Ui, connections: &[&Connection]) {
-    let mut totals = std::collections::BTreeMap::<String, (i64, i64, usize)>::new();
-    for connection in connections {
-        let entry = totals
-            .entry(
-                connection_kind(&connection.flow.protocol, connection.flow.remote.port())
-                    .to_owned(),
-            )
-            .or_default();
-        entry.0 += connection.sent;
-        entry.1 += connection.received;
-        entry.2 += 1;
+/// The flow table shared by the application and per-process detail panes.
+fn flow_table(ui: &mut egui::Ui, id: &str, connections: &[&Connection]) {
+    table(
+        ui,
+        id,
+        &[
+            "Protocol",
+            "Local address",
+            "Remote address",
+            "Sent",
+            "Received",
+        ],
+        |ui| {
+            for connection in connections {
+                ui.label(
+                    RichText::new(connection_kind(
+                        &connection.flow.protocol,
+                        connection.flow.remote.port(),
+                    ))
+                    .color(theme::ACCENT),
+                );
+                ui.label(connection.flow.local.to_string());
+                let remote = connection.flow.remote.to_string();
+                let response = ui.label(&remote);
+                response.context_menu(|ui| {
+                    if ui.button("Copy address").clicked() {
+                        ui.ctx().copy_text(remote.clone());
+                        ui.close();
+                    }
+                });
+                ui.label(format::bytes(connection.sent));
+                ui.label(format::bytes(connection.received));
+                ui.end_row();
+            }
+        },
+    );
+}
+
+/// The per-process view: every running process, plus processes observed transferring even
+/// when the snapshot no longer lists them. One row per PID and executable.
+fn process_workspace(
+    ui: &mut egui::Ui,
+    live: &TrafficSnapshot,
+    running: &[ProcessEntry],
+    search: &mut String,
+    selection: &mut Option<(u32, String)>,
+) {
+    let rows = merge_processes(running, &live.processes);
+    section(
+        ui,
+        "Processes",
+        &format!(
+            "Every process running on this device, refreshed at most every {} seconds, plus any \
+             process observed transferring in the last {CONNECTION_INACTIVITY} s even if it has \
+             since exited. Rates come from captured packets, so while live capture is down they \
+             are shown as dashes rather than zeros. Connection records are saved locally.",
+            PROCESS_SNAPSHOT_REFRESH.as_secs()
+        ),
+    );
+    let mut filter = search.clone();
+    let mut selected = selection.clone();
+    let query = filter.trim().to_lowercase();
+    let filtered: Vec<&ProcessListRow> = rows
+        .iter()
+        .filter(|row| process_matches(row.pid, &row.app, &query))
+        .collect();
+    // Observed rows keep the snapshot's busiest-first order, idle running rows follow it.
+    if selected.as_ref().is_none_or(|(pid, app)| {
+        !filtered
+            .iter()
+            .any(|row| row.pid == *pid && row.app == *app)
+    }) {
+        selected = filtered.first().map(|row| (row.pid, row.app.clone()));
     }
+    let selected_for_detail = selected.clone();
+    let unavailable = live.error.is_some();
+    egui::Frame::new()
+        .fill(theme::PANEL)
+        .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
+        .corner_radius(6)
+        .inner_margin(14)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Processes on this device").strong());
+                ui.add(
+                    egui::TextEdit::singleline(&mut filter)
+                        .hint_text("Search by PID or app")
+                        .desired_width(240.0),
+                );
+                if !filter.is_empty() && ui.small_button("Clear").clicked() {
+                    filter.clear();
+                }
+                let transferring = rows.iter().filter(|row| row.traffic.is_some()).count();
+                ui.label(
+                    RichText::new(if query.is_empty() {
+                        format!("{} processes · {} transferring", rows.len(), transferring)
+                    } else {
+                        format!("{} of {} match", filtered.len(), rows.len())
+                    })
+                    .small()
+                    .color(theme::MUTED),
+                );
+            });
+            ui.add_space(12.0);
+            if rows.is_empty() {
+                if live.error.is_some() {
+                    apps::empty(
+                        ui,
+                        "No live data",
+                        "Live capture is unavailable. Saved traffic is shown below.",
+                    );
+                } else {
+                    apps::empty(
+                        ui,
+                        "No processes listed",
+                        "Running processes appear here as soon as the process snapshot is taken.",
+                    );
+                }
+                return;
+            }
+            if filtered.is_empty() {
+                apps::empty(
+                    ui,
+                    &format!("No processes match “{}”", filter.trim()),
+                    "Try a PID or an application name, or clear the search.",
+                );
+                return;
+            }
+            if ui.available_width() >= 900.0 {
+                ui.columns(2, |columns| {
+                    process_rail(&mut columns[0], &filtered, unavailable, &mut selected);
+                    process_detail(&mut columns[1], live, &rows, selected_for_detail.as_ref());
+                });
+            } else {
+                process_rail(ui, &filtered, unavailable, &mut selected);
+                ui.add_space(14.0);
+                process_detail(ui, live, &rows, selected_for_detail.as_ref());
+            }
+        });
+    *search = filter;
+    *selection = selected;
+}
+
+fn process_rail(
+    ui: &mut egui::Ui,
+    rows: &[&ProcessListRow],
+    unavailable: bool,
+    selected: &mut Option<(u32, String)>,
+) {
+    egui::ScrollArea::vertical()
+        .id_salt("network_process_rail")
+        .max_height(280.0)
+        .show(ui, |ui| {
+            for row in rows {
+                let active = selected
+                    .as_ref()
+                    .is_some_and(|(pid, app)| *pid == row.pid && app == &row.app);
+                let name = if row.running {
+                    format!("{} · PID {}", row.app, row.pid)
+                } else {
+                    format!("{} · PID {} · not running", row.app, row.pid)
+                };
+                let response = ui
+                    .horizontal(|ui| {
+                        if let Some(icon) = super::process_icons::icon(ui.ctx(), row.pid, &row.app)
+                        {
+                            ui.image((icon.id(), egui::vec2(20.0, 20.0)));
+                        } else {
+                            ui.allocate_space(egui::vec2(20.0, 20.0));
+                        }
+                        ui.selectable_label(active, RichText::new(name).strong())
+                    })
+                    .inner;
+                if response.clicked() {
+                    *selected = Some((row.pid, row.app.clone()));
+                }
+                // Copying only: a process row is observational, so nothing here is acted on.
+                response.context_menu(|ui| {
+                    if ui.button("Copy PID").clicked() {
+                        ui.ctx().copy_text(row.pid.to_string());
+                        ui.close();
+                    }
+                    if ui.button("Copy process name").clicked() {
+                        ui.ctx().copy_text(row.app.clone());
+                        ui.close();
+                    }
+                });
+                let line = ui.label(
+                    RichText::new(traffic_line(row, unavailable))
+                        .small()
+                        .color(theme::MUTED),
+                );
+                if !row.running {
+                    line.on_hover_text(
+                        "Observed transferring, but absent from the latest process snapshot: it \
+                         may have exited, or the snapshot may be up to 10 seconds old.",
+                    );
+                }
+                ui.add_space(5.0);
+            }
+        });
+}
+
+fn process_detail(
+    ui: &mut egui::Ui,
+    live: &TrafficSnapshot,
+    rows: &[ProcessListRow],
+    selected: Option<&(u32, String)>,
+) {
+    let Some((pid, app)) = selected else {
+        apps::empty(
+            ui,
+            "Select a process",
+            "Live per-process details will appear here.",
+        );
+        return;
+    };
+    let Some(row) = rows.iter().find(|row| row.pid == *pid && row.app == *app) else {
+        apps::empty(
+            ui,
+            "Process no longer listed",
+            "It has neither traffic nor a place in the process list, so its live totals are no longer shown.",
+        );
+        return;
+    };
     ui.horizontal_wrapped(|ui| {
-        for (kind, (sent, received, count)) in totals {
+        ui.label(
+            RichText::new(format!("{} · PID {}", row.app, pid))
+                .size(20.0)
+                .strong()
+                .color(theme::ACCENT),
+        );
+        match row.traffic {
+            Some(traffic) => ui.label(
+                RichText::new(format!("{} active flows", traffic.connections)).color(theme::MUTED),
+            ),
+            None => ui.label(RichText::new("running").color(theme::MUTED)),
+        }
+    });
+    if !row.running {
+        ui.label(
+            RichText::new(
+                "Not in the latest process snapshot: it may have exited, or the snapshot may be \
+                 up to 10 seconds old.",
+            )
+            .small()
+            .color(theme::MUTED),
+        );
+    }
+    let Some(traffic) = row.traffic else {
+        ui.label(
+            RichText::new(if live.error.is_some() {
+                "Live capture is unavailable, so no traffic can be measured for this process."
+            } else {
+                "This process is running, but no packets have been attributed to it since \
+                 AppWatch started."
+            })
+            .small()
+            .color(theme::MUTED),
+        );
+        return;
+    };
+    ui.label(
+        RichText::new(
+            "Live traffic attributed to this process: totals cover only the time it has been \
+             seen. Individual connection records are saved locally.",
+        )
+        .small()
+        .color(theme::MUTED),
+    );
+    ui.add_space(7.0);
+    // Dashes, not zeros: while capture is down a zero rate would claim the process is idle.
+    let (upload, download) = if live.error.is_some() {
+        ("—".to_owned(), "—".to_owned())
+    } else {
+        (
+            format!("{}/s", format::bytes(traffic.upload_rate)),
+            format!("{}/s", format::bytes(traffic.download_rate)),
+        )
+    };
+    ui.columns(3, |columns| {
+        metric(&mut columns[0], "Upload", &upload);
+        metric(&mut columns[1], "Download", &download);
+        metric(
+            &mut columns[2],
+            "Total while observed",
+            &format::bytes(traffic.sent + traffic.received),
+        );
+    });
+    let connections = connections_for_process(&live.connections, traffic);
+    protocol_summary(ui, &connections);
+    ui.add_space(6.0);
+    if connections.is_empty() {
+        if traffic.connections > 0 {
+            apps::empty(
+                ui,
+                "Flows not listed",
+                &format!(
+                    "{} active flows exist, but only the latest {MAX_LISTED_CONNECTIONS} across all applications are listed.",
+                    traffic.connections
+                ),
+            );
+        } else {
+            apps::empty(
+                ui,
+                "No active flows",
+                &format!(
+                    "No flows seen in the last {CONNECTION_INACTIVITY} s for this process. \
+                     Totals above cover only what was observed while it was listed."
+                ),
+            );
+        }
+        return;
+    }
+    let note = if connections.len() < traffic.connections {
+        format!(
+            "Showing {} of {} active flows: only the latest {MAX_LISTED_CONNECTIONS} across all applications are listed, \
+             so protocol totals cover listed flows only.",
+            connections.len(),
+            traffic.connections
+        )
+    } else {
+        "Observed bytes per flow, newest first.".to_owned()
+    };
+    ui.label(RichText::new(note).small().color(theme::MUTED));
+    egui::ScrollArea::vertical()
+        .id_salt("selected_process_connections")
+        .max_height(190.0)
+        .show(ui, |ui| {
+            flow_table(ui, "selected_process_connections_table", &connections)
+        });
+}
+
+fn protocol_summary(ui: &mut egui::Ui, connections: &[&Connection]) {
+    ui.horizontal_wrapped(|ui| {
+        for (kind, totals) in protocol_totals(connections) {
             egui::Frame::new()
                 .fill(theme::PANEL_ALT)
                 .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
@@ -719,9 +828,10 @@ fn protocol_summary(ui: &mut egui::Ui, connections: &[&Connection]) {
                     ui.label(RichText::new(kind).strong().color(theme::ACCENT));
                     ui.label(
                         RichText::new(format!(
-                            "{count} flows · ↑ {} · ↓ {}",
-                            format::bytes(sent),
-                            format::bytes(received)
+                            "{} flows · ↑ {} · ↓ {}",
+                            totals.flows,
+                            format::bytes(totals.sent),
+                            format::bytes(totals.received)
                         ))
                         .small()
                         .color(theme::MUTED),
@@ -731,39 +841,23 @@ fn protocol_summary(ui: &mut egui::Ui, connections: &[&Connection]) {
     });
 }
 
-fn connection_kind(protocol: &Protocol, remote_port: u16) -> &'static str {
-    match (protocol, remote_port) {
-        (Protocol::Tcp, 80) | (Protocol::Tcp, 8080) => "TCP :80 / :8080",
-        (Protocol::Tcp, 443) => "TCP :443",
-        (Protocol::Tcp, _) => "TCP",
-        (Protocol::Udp, _) => "UDP",
-        (Protocol::Quic, _) => "QUIC (likely)",
-    }
-}
-
-fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
-    let selection_id = egui::Id::new("network_http_selected_app");
-    let filter_id = egui::Id::new("network_http_filter");
-    let mut selected_app = ui.data_mut(|data| {
-        data.get_temp::<Option<String>>(selection_id)
-            .unwrap_or_default()
-    });
-    let mut filter = ui.data_mut(|data| data.get_temp::<String>(filter_id).unwrap_or_default());
-    let entries: Vec<RequestSummary> = inspection
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .entries
-        .iter()
-        .filter(|entry| !entry.method.is_empty())
-        .map(RequestSummary::from)
-        .collect();
+fn http_activity(
+    ui: &mut egui::Ui,
+    inspection: &Inspection,
+    search: &str,
+    request_filter: &mut String,
+    request_app: &mut Option<String>,
+) {
+    let mut selected_app = request_app.clone();
+    let mut filter = request_filter.clone();
+    let entries = crate::presentation::request_filter::snapshot(inspection);
     section(
         ui,
         "HTTP requests by application",
         "Requests captured by the local inspection proxy, grouped by the sending application. \
          Filter with process:, host:, method:, status:, protocol:, ip:, port: or ja4:; a plain \
-         word matches any field.",
+         word matches any field. ip: only matches a host the request itself wrote as an address: \
+         requests store no resolved remote IP.",
     );
     egui::Frame::new()
         .fill(theme::PANEL)
@@ -792,15 +886,12 @@ fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
             if let Err(error) = validate_filter(&filter) {
                 ui.label(RichText::new(error).small().color(theme::DANGER));
             }
-            let query = search.trim().to_lowercase();
-            let matched: Vec<RequestSummary> = entries
-                .iter()
-                .filter(|entry| {
-                    entry.process.to_lowercase().contains(&query) && matches_filter(entry, &filter)
-                })
-                .cloned()
-                .collect();
-            ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
+            let RequestGroups {
+                matched,
+                apps,
+                active: active_process,
+                narrowed,
+            } = group_requests(&entries, search, &filter, selected_app.as_deref());
             if matched.is_empty() {
                 if !filter.trim().is_empty() {
                     apps::empty(
@@ -820,12 +911,6 @@ fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
                 }
                 return;
             }
-            let mut apps: Vec<String> = matched
-                .iter()
-                .map(|entry| entry.process.clone())
-                .collect();
-            apps.sort();
-            apps.dedup();
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
@@ -843,12 +928,6 @@ fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
                 );
             });
             ui.add_space(10.0);
-            let active_process = selected_app
-                .as_deref()
-                .filter(|selected| apps.iter().any(|app| app == selected))
-                .map(str::to_owned)
-                .or_else(|| apps.first().cloned());
-            let narrowed = !query.is_empty() || !filter.trim().is_empty();
             if ui.available_width() >= 900.0 {
                 ui.columns(2, |columns| {
                     request_app_list(
@@ -877,7 +956,8 @@ fn http_activity(ui: &mut egui::Ui, inspection: &Inspection, search: &str) {
                 request_details(ui, &matched, active_process.as_deref(), narrowed);
             }
         });
-    ui.data_mut(|data| data.insert_temp(selection_id, selected_app));
+    *request_filter = filter;
+    *request_app = selected_app;
 }
 
 fn request_app_list(
@@ -1043,120 +1123,4 @@ fn table(ui: &mut egui::Ui, id: &str, columns: &[&str], rows: impl FnOnce(&mut e
                     rows(ui);
                 });
         });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect()
-    }
-
-    fn summary() -> RequestSummary {
-        let (host, port, protocol) = request_target(
-            "https://example.com:8443/api?v=1",
-            &headers(&[("host", "example.com:8443")]),
-            false,
-            true,
-        );
-        RequestSummary {
-            at: 1_700_000_000,
-            process: "Discord.exe".to_owned(),
-            method: "GET".to_owned(),
-            url: "https://example.com:8443/api?v=1".to_owned(),
-            status: Some(200),
-            host,
-            port,
-            protocol,
-            ja4: Some("t13d1516h2_0123_4567".to_owned()),
-        }
-    }
-
-    #[test]
-    fn request_target_reads_the_url_authority_and_falls_back_to_the_host_header() {
-        let (host, port, protocol) =
-            request_target("https://user@example.com:8443/a?b=1", &[], false, true);
-        assert_eq!(host, "example.com");
-        assert_eq!(port, Some(8443));
-        assert_eq!(protocol, "https");
-
-        // An origin-form request carries neither scheme nor authority in its URL.
-        let (host, port, protocol) = request_target(
-            "/api",
-            &headers(&[("Host", "example.com:8080")]),
-            false,
-            false,
-        );
-        assert_eq!(host, "example.com");
-        assert_eq!(port, Some(8080));
-        assert_eq!(protocol, "http");
-
-        // Without an explicit port, the scheme's default is the port that was dialled.
-        let (host, port, protocol) =
-            request_target("/api", &headers(&[("host", "example.com")]), false, true);
-        assert_eq!(host, "example.com");
-        assert_eq!(port, Some(443));
-        assert_eq!(protocol, "https");
-
-        let (host, port, protocol) = request_target("http://[::1]/x", &[], false, false);
-        assert_eq!(host, "::1");
-        assert_eq!(port, Some(80));
-        assert_eq!(protocol, "http");
-    }
-
-    #[test]
-    fn protocol_falls_back_to_the_connection_when_the_url_has_no_scheme() {
-        assert_eq!(protocol_for("", false, true), "https");
-        assert_eq!(protocol_for("", true, true), "wss");
-        assert_eq!(protocol_for("", true, false), "ws");
-        assert_eq!(protocol_for("", false, false), "http");
-        assert_eq!(protocol_for("https", true, true), "wss");
-    }
-
-    #[test]
-    fn filter_combines_field_terms_and_rejects_unusable_ones() {
-        let entry = summary();
-        assert!(validate_filter("process:Discord.exe method:get status:200").is_ok());
-        let unknown = validate_filter("owner:me").unwrap_err();
-        assert!(unknown.contains("Unknown filter"));
-        assert!(unknown.contains("ja4:"));
-        assert!(validate_filter("status:not-a-number").is_err());
-        assert!(validate_filter("port:not-a-number").is_err());
-
-        assert!(matches_filter(
-            &entry,
-            "process:discord method:get status:200 port:8443 protocol:https host:example ja4:t13"
-        ));
-        assert!(!matches_filter(&entry, "method:post"));
-        assert!(!matches_filter(&entry, "status:500"));
-        assert!(!matches_filter(&entry, "port:443"));
-        assert!(!matches_filter(&entry, "owner:me"));
-        // A term without a field searches the request as a whole.
-        assert!(matches_filter(&entry, "discord.exe"));
-        assert!(matches_filter(&entry, "/api"));
-        assert!(matches_filter(&entry, ""));
-    }
-
-    #[test]
-    fn ip_filter_matches_only_hosts_written_as_addresses() {
-        let mut entry = summary();
-        assert!(!matches_filter(&entry, "ip:93.184"));
-        entry.host = "93.184.216.34".to_owned();
-        assert!(matches_filter(&entry, "ip:93.184"));
-        assert!(!matches_filter(&entry, "ip:192.168"));
-    }
-
-    #[test]
-    fn pending_status_matches_no_status_filter() {
-        let mut entry = summary();
-        entry.status = None;
-        assert!(!matches_filter(&entry, "status:200"));
-        assert!(!matches_filter(&entry, "status:"));
-        entry.status = Some(503);
-        assert!(matches_filter(&entry, "status:503"));
-    }
 }
