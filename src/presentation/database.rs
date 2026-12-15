@@ -16,6 +16,8 @@ pub(crate) struct DatabaseViewModel {
     pub(crate) selected: Option<String>,
     /// The table the sample was loaded for, with the sample or why it failed.
     pub(crate) sample: Option<(String, Result<TableSample, String>)>,
+    /// When Copy as Mermaid was last used, in egui seconds, to show a short confirmation.
+    pub(crate) copied_at: Option<f64>,
     positions: HashMap<String, (f32, f32)>,
 }
 
@@ -32,6 +34,11 @@ impl DatabaseViewModel {
             table.to_owned(),
             ((x + delta.0).max(0.0), (y + delta.1).max(0.0)),
         );
+    }
+
+    /// Forgets every dragged position, so boxes return to the default layout.
+    pub(crate) fn reset_layout(&mut self) {
+        self.positions.clear();
     }
 
     /// True when the selected table has no sample loaded yet.
@@ -216,6 +223,8 @@ mod tests {
         assert_eq!(vm.position("a", (5.0, 5.0)), (15.0, 25.0));
         vm.drag("a", (5.0, 5.0), (-500.0, -500.0));
         assert_eq!(vm.position("a", (5.0, 5.0)), (0.0, 0.0));
+        vm.reset_layout();
+        assert_eq!(vm.position("a", (5.0, 5.0)), (5.0, 5.0));
     }
 
     #[test]

@@ -1,6 +1,9 @@
 use eframe::egui::{self, Color32, RichText};
 
-use super::{apps, format, theme};
+use super::{
+    apps, format, theme,
+    widgets::{metric, section},
+};
 use crate::{
     common::config::BOOT_HISTORY_WINDOW,
     common::domain::{AppCrash, BootEvent, BootEventKind},
@@ -18,7 +21,7 @@ pub fn show(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.label(RichText::new("System health").size(28.0).strong());
+            super::widgets::page_title(ui, "System health");
             ui.label(
                 RichText::new(format!(
                     "Windows events from the last {} days.",
@@ -143,7 +146,7 @@ fn summary(ui: &mut egui::Ui, events: &[BootEvent], crashes: &[AppCrash], now: T
         .uptime
         .map_or_else(|| "Unknown".to_owned(), format::duration);
     egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
-        .corner_radius(6).inner_margin(18).show(ui, |ui| {
+        .corner_radius(theme::CARD_RADIUS).inner_margin(18).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             if ui.available_width() >= 700.0 {
                 ui.columns(4, |columns| {
@@ -170,16 +173,3 @@ fn summary(ui: &mut egui::Ui, events: &[BootEvent], crashes: &[AppCrash], now: T
         });
 }
 
-fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.vertical(|ui| {
-        ui.label(RichText::new(label).color(theme::MUTED));
-        ui.label(RichText::new(value).size(24.0).strong());
-    });
-}
-
-fn section(ui: &mut egui::Ui, title: &str, detail: &str) {
-    ui.add_space(24.0);
-    ui.label(RichText::new(title).size(19.0).strong());
-    ui.label(RichText::new(detail).color(theme::MUTED));
-    ui.add_space(10.0);
-}

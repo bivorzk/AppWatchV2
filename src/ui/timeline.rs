@@ -15,7 +15,7 @@ const BAR_ROUNDING: f32 = 2.0;
 const MIN_BAR_WIDTH: f32 = 2.0;
 
 pub fn show(ui: &mut egui::Ui, sessions: &[Session], now: Timestamp) {
-    ui.label(RichText::new("Activity timeline").size(28.0).strong());
+    super::widgets::page_title(ui, "Activity timeline");
     ui.label(
         RichText::new("Foreground sessions over the last 24 hours, for your most active apps.")
             .color(theme::MUTED),

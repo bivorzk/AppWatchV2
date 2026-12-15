@@ -1,6 +1,7 @@
 use eframe::egui::{self, RichText};
 
-use super::{format, theme};
+use super::{format, theme, widgets::metric_with_detail as metric};
+pub(super) use super::widgets::{bars, empty};
 use crate::{
     common::domain::{AppName, AppStats, Session},
     common::units::{Seconds, Timestamp},
@@ -32,7 +33,7 @@ fn show_content(
     now: Timestamp,
     vm: &mut AppsViewModel,
 ) {
-    ui.label(RichText::new("App activity").size(28.0).strong());
+    super::widgets::page_title(ui, "App activity");
     ui.label(RichText::new("A closer look at how you spend your time.").color(theme::MUTED));
     ui.add_space(22.0);
     ui.horizontal(|ui| {
@@ -84,13 +85,10 @@ fn show_content(
         .collect();
     if !top.is_empty() {
         ui.add_space(22.0);
-        ui.label(RichText::new("Most active apps").size(19.0).strong());
+        ui.label(RichText::new("Most active apps").size(theme::SECTION_SIZE).strong());
         ui.label(
-            RichText::new(format!(
-                "{} active time, compared with your most used app.",
-                vm.period.label()
-            ))
-            .color(theme::MUTED),
+            RichText::new("Foreground time, compared with your most used app.")
+                .color(theme::MUTED),
         );
         ui.add_space(8.0);
         bars(ui, &top);
@@ -98,7 +96,7 @@ fn show_content(
     ui.add_space(22.0);
     ui.horizontal_wrapped(|ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new("Your apps").size(19.0).strong());
+            ui.label(RichText::new("Your apps").size(theme::SECTION_SIZE).strong());
             ui.label(
                 RichText::new(format!(
                     "{} usage, sorted by active time",
@@ -178,46 +176,5 @@ fn show_content(
                         ui.end_row();
                     }
                 });
-        });
-}
-
-pub(super) fn bars(ui: &mut egui::Ui, rows: &[(&str, i64, String)]) {
-    let max = rows.iter().map(|row| row.1).max().unwrap_or(0);
-    if max <= 0 {
-        return;
-    }
-    for (name, value, display) in rows {
-        ui.horizontal(|ui| {
-            ui.add_sized([150.0, 20.0], egui::Label::new(*name).truncate())
-                .on_hover_text(*name);
-            let width = (ui.available_width() - 115.0).max(100.0);
-            ui.add_sized(
-                [width, 12.0],
-                egui::ProgressBar::new((*value as f32 / max as f32).clamp(0.0, 1.0))
-                    .fill(theme::ACCENT),
-            );
-            ui.label(RichText::new(display).color(theme::TEXT));
-        });
-    }
-}
-
-fn metric(ui: &mut egui::Ui, label: &str, value: &str, detail: &str) {
-    ui.vertical(|ui| {
-        ui.label(RichText::new(label).color(theme::MUTED));
-        ui.label(RichText::new(value).size(25.0).strong());
-        ui.label(RichText::new(detail).small().color(theme::MUTED));
-    });
-}
-
-pub(super) fn empty(ui: &mut egui::Ui, title: &str, detail: &str) {
-    egui::Frame::new()
-        .fill(theme::PANEL)
-        .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
-        .corner_radius(6)
-        .inner_margin(20)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(title).strong());
-            ui.label(RichText::new(detail).color(theme::MUTED));
         });
 }

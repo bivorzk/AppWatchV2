@@ -6,6 +6,7 @@ mod process_icons;
 mod system;
 mod theme;
 mod timeline;
+mod widgets;
 
 use eframe::egui;
 
@@ -69,12 +70,19 @@ impl AppWatchUi {
             .show(ui, |ui| {
                 let wide = ui.available_width() >= 760.0;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new("AW")
-                            .size(21.0)
-                            .strong()
-                            .color(theme::ACCENT),
-                    );
+                    egui::Frame::new()
+                        .fill(theme::SURFACE_HOVER)
+                        .stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.45)))
+                        .corner_radius(theme::CARD_RADIUS)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("AW")
+                                    .size(20.0)
+                                    .strong()
+                                    .color(theme::ACCENT),
+                            );
+                        });
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("AppWatch").size(19.0).strong());
                         ui.label(
@@ -100,8 +108,24 @@ impl AppWatchUi {
     }
 
     fn tab_button(&mut self, ui: &mut egui::Ui, tab: Tab) {
-        let mut selected = self.vm.tab;
-        if ui.selectable_value(&mut selected, tab, tab.label()).clicked() {
+        let selected = self.vm.tab == tab;
+        let response = ui.selectable_label(selected, tab.label());
+        // The accent underline grows out from the middle, so a change of tab is followed by eye.
+        let grown = ui.ctx().animate_bool_with_time_and_easing(
+            response.id.with("underline"),
+            selected,
+            0.18,
+            egui::emath::easing::cubic_out,
+        );
+        if grown > 0.0 {
+            let rect = response.rect;
+            let line = egui::Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.bottom() + 2.0),
+                egui::vec2((rect.width() - 12.0) * grown, 2.0),
+            );
+            ui.painter().rect_filled(line, 1.0, theme::ACCENT);
+        }
+        if response.clicked() {
             self.vm.select_tab(tab);
         }
     }
@@ -109,11 +133,10 @@ impl AppWatchUi {
     fn content(&mut self, ui: &mut egui::Ui) {
         let vm = &mut self.vm;
         if let Some(error) = &vm.error {
-            egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::DANGER))
-                .inner_margin(12).show(ui, |ui| {
-                    ui.colored_label(theme::DANGER, format!("Could not refresh data: {error}"));
-                    ui.label("AppWatch will try again automatically. Previously loaded data may be out of date.");
-                });
+            widgets::card(ui, theme::DANGER, 14, |ui| {
+                ui.colored_label(theme::DANGER, format!("Could not refresh data: {error}"));
+                ui.label("AppWatch will try again automatically. Previously loaded data may be out of date.");
+            });
             ui.add_space(14.0);
         }
         let now = vm.now();

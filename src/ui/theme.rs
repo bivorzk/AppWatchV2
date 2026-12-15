@@ -29,6 +29,16 @@ const BUTTON_PADDING: Vec2 = Vec2::new(10.0, 6.0);
 const MIN_INTERACT_HEIGHT: f32 = 28.0;
 const BORDER_WIDTH: f32 = 1.0;
 
+/// One type scale for every screen.
+pub const TITLE_SIZE: f32 = 28.0;
+pub const SECTION_SIZE: f32 = 19.0;
+pub const METRIC_SIZE: f32 = 25.0;
+/// Panels and cards never round more than this.
+pub const CARD_RADIUS: u8 = 8;
+const WIDGET_RADIUS: u8 = 6;
+/// Hover and focus colour changes take this long: noticeable, never sluggish.
+const ANIMATION_SECONDS: f32 = 0.12;
+
 pub const GRID_SPACING: [f32; 2] = [32.0, 8.0];
 
 pub fn apply(context: &egui::Context) {
@@ -51,6 +61,22 @@ pub fn apply(context: &egui::Context) {
     visuals.widgets.active.bg_fill = ACTIVE_BG;
     visuals.widgets.active.bg_stroke = Stroke::new(BORDER_WIDTH, ACCENT);
 
+    visuals.hyperlink_color = ACCENT;
+    visuals.window_corner_radius = egui::CornerRadius::same(CARD_RADIUS);
+    visuals.menu_corner_radius = egui::CornerRadius::same(CARD_RADIUS);
+    for widget in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(WIDGET_RADIUS);
+    }
+    // A pressable thing grows a hair under the pointer and gives way when pressed.
+    visuals.widgets.hovered.expansion = 1.0;
+    visuals.widgets.active.expansion = -1.0;
+    style.animation_time = ANIMATION_SECONDS;
+    style.spacing.scroll = egui::style::ScrollStyle::thin();
     style.spacing.item_spacing = ITEM_SPACING;
     style.spacing.button_padding = BUTTON_PADDING;
     style.spacing.interact_size.y = MIN_INTERACT_HEIGHT;

@@ -37,10 +37,10 @@ pub fn show(
     let mut confirm_relaunch_all = *relaunch_all_state;
     let mut confirm_trust = *trust_state;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.label(RichText::new("Request inspection").size(28.0).strong());
+        super::widgets::page_title(ui, "Request inspection");
         ui.label(RichText::new("Inspect HTTP and HTTPS requests sent through the local proxy.").color(theme::MUTED));
         ui.add_space(20.0);
-        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE_SOFT)).corner_radius(6).inner_margin(18).show(ui, |ui| {
+        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE_SOFT)).corner_radius(theme::CARD_RADIUS).inner_margin(18).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(if running { "Proxy starting or running" } else { "Proxy stopped" }).strong().color(if running { theme::ACCENT } else { theme::MUTED }));
                 ui.add_space(16.0);
@@ -73,7 +73,7 @@ pub fn show(
             if let Some(error) = &history_error { ui.colored_label(theme::DANGER, error); }
         });
         ui.add_space(12.0);
-        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE_SOFT)).corner_radius(6).inner_margin(18).show(ui, |ui| {
+        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE_SOFT)).corner_radius(theme::CARD_RADIUS).inner_margin(18).show(ui, |ui| {
             ui.label(RichText::new("Launch through proxy").size(19.0).strong());
             ui.label(RichText::new("The proxy must be running. Browser runtimes receive their native proxy flags automatically.").color(theme::MUTED));
             ui.add_space(8.0);

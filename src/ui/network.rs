@@ -1,6 +1,9 @@
 use eframe::egui::{self, RichText};
 
-use super::{apps, format, theme};
+use super::{
+    apps, format, theme,
+    widgets::{metric, section, table},
+};
 use crate::{
     common::config::{CONNECTION_INACTIVITY, MAX_LISTED_CONNECTIONS},
     inspection::Inspection,
@@ -31,7 +34,7 @@ pub fn show(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.label(RichText::new("Network activity").size(28.0).strong());
+            super::widgets::page_title(ui, "Network activity");
             ui.label(
                 RichText::new(
                     "Observed from packets on this device and grouped by the application that owns each connection. \
@@ -44,7 +47,7 @@ pub fn show(
                 egui::Frame::new()
                     .fill(theme::PANEL)
                     .stroke(egui::Stroke::new(1.0, theme::DANGER))
-                    .corner_radius(6)
+                    .corner_radius(theme::CARD_RADIUS)
                     .inner_margin(14)
                     .show(ui, |ui| {
                         ui.label(
@@ -69,7 +72,7 @@ pub fn show(
                 egui::Frame::new()
                     .fill(theme::PANEL)
                     .stroke(egui::Stroke::new(1.0, theme::WARNING))
-                    .corner_radius(6)
+                    .corner_radius(theme::CARD_RADIUS)
                     .inner_margin(14)
                     .show(ui, |ui| {
                         ui.label(
@@ -118,7 +121,7 @@ fn totals(ui: &mut egui::Ui, live: &TrafficSnapshot) {
     egui::Frame::new()
         .fill(theme::PANEL)
         .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
-        .corner_radius(6)
+        .corner_radius(theme::CARD_RADIUS)
         .inner_margin(16)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -184,7 +187,7 @@ fn application_workspace(
     egui::Frame::new()
         .fill(theme::PANEL)
         .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
-        .corner_radius(6)
+        .corner_radius(theme::CARD_RADIUS)
         .inner_margin(14)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -318,7 +321,7 @@ fn app_rail(
         egui::Frame::new()
             .fill(theme::PANEL)
             .stroke(egui::Stroke::new(1.0, theme::DANGER))
-            .corner_radius(6)
+            .corner_radius(theme::CARD_RADIUS)
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.label(
@@ -564,7 +567,7 @@ fn process_workspace(
     egui::Frame::new()
         .fill(theme::PANEL)
         .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
-        .corner_radius(6)
+        .corner_radius(theme::CARD_RADIUS)
         .inner_margin(14)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -864,7 +867,7 @@ fn http_activity(
     egui::Frame::new()
         .fill(theme::PANEL)
         .stroke(egui::Stroke::new(1.0, theme::LINE_SOFT))
-        .corner_radius(6)
+        .corner_radius(theme::CARD_RADIUS)
         .inner_margin(14)
         .show(ui, |ui| {
             if entries.is_empty() {
@@ -1127,35 +1130,3 @@ fn saved_traffic(ui: &mut egui::Ui, history: &[AppTraffic]) {
     );
 }
 
-fn metric(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.vertical(|ui| {
-        ui.label(RichText::new(label).color(theme::MUTED));
-        ui.label(RichText::new(value).size(23.0).strong().color(theme::TEXT));
-    });
-}
-
-fn section(ui: &mut egui::Ui, title: &str, detail: &str) {
-    ui.add_space(20.0);
-    ui.label(RichText::new(title).size(19.0).strong());
-    ui.label(RichText::new(detail).color(theme::MUTED));
-    ui.add_space(9.0);
-}
-
-fn table(ui: &mut egui::Ui, id: &str, columns: &[&str], rows: impl FnOnce(&mut egui::Ui)) {
-    egui::ScrollArea::horizontal()
-        .id_salt((id, "scroll"))
-        .show(ui, |ui| {
-            egui::Grid::new(id)
-                .striped(true)
-                .num_columns(columns.len())
-                .min_col_width(90.0)
-                .spacing([22.0, 10.0])
-                .show(ui, |ui| {
-                    for title in columns {
-                        ui.label(RichText::new(*title).color(theme::MUTED).small());
-                    }
-                    ui.end_row();
-                    rows(ui);
-                });
-        });
-}
