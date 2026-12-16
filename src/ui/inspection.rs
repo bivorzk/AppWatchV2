@@ -1,14 +1,16 @@
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, RichText, Sense, Stroke, vec2};
 
-use super::{apps, format, theme};
-use crate::inspection::{ADDRESS, Inspection};
+use super::{
+    apps, format, theme,
+    widgets::card,
+};
+use crate::{
+    inspection::{ADDRESS, Inspection},
+    presentation::requests::{RequestRow, RequestsSnapshot, RequestsViewModel},
+};
 
-pub fn show(
-    ui: &mut egui::Ui,
-    inspection: &Inspection,
-    vm: &mut crate::presentation::requests::RequestsViewModel,
-) {
-    let crate::presentation::requests::RequestsSnapshot {
+pub fn show(ui: &mut egui::Ui, inspection: &Inspection, vm: &mut RequestsViewModel) {
+    let RequestsSnapshot {
         running,
         error,
         history_error,
@@ -18,7 +20,7 @@ pub fn show(
     let entries = vm.visible_rows(entries);
     let paused = vm.is_paused();
     let mut pause_clicked = false;
-    let crate::presentation::requests::RequestsViewModel {
+    let RequestsViewModel {
         selected,
         executable,
         arguments,
@@ -39,91 +41,110 @@ pub fn show(
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         super::widgets::page_title(ui, "Request inspection");
         ui.label(RichText::new("Inspect HTTP and HTTPS requests sent through the local proxy.").color(theme::MUTED));
-        ui.add_space(20.0);
-        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE_SOFT)).corner_radius(theme::CARD_RADIUS).inner_margin(18).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(if running { "Proxy starting or running" } else { "Proxy stopped" }).strong().color(if running { theme::ACCENT } else { theme::MUTED }));
-                ui.add_space(16.0);
-                if running {
-                    if ui.button("Stop proxy").clicked() { inspection.stop(); }
-                } else if ui.button("Start proxy").clicked() {
-                    if let Err(error) = crate::presentation::requests::start_proxy(inspection) { *message = Some(error); }
+        ui.add_space(18.0);
+
+        card(ui, theme::LINE_SOFT, 18, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.5, if running { theme::SUCCESS } else { theme::MUTED });
+                ui.label(RichText::new(if running { "Proxy starting or running" } else { "Proxy stopped" }).strong().size(15.0));
+                chip(ui, ADDRESS, theme::ACCENT);
+                if ui.small_button("Copy address").clicked() {
+                    ui.ctx().copy_text(ADDRESS.to_owned());
                 }
-                if ui.button(if paused { "Resume list" } else { "Pause list" }).on_hover_text("Freezes the list below; capture and saving continue.").clicked() {
-                    pause_clicked = true;
-                }
-                ui.checkbox(hide_ja4_differences, "Hide JA4 differences");
-                if ui.button("Clear requests").clicked() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if running {
+                        if ui.button("Stop proxy").clicked() { inspection.stop(); }
+                    } else if ui.button("Start proxy").clicked() {
+                        if let Err(error) = crate::presentation::requests::start_proxy(inspection) { *message = Some(error); }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("Point an app's HTTP proxy at this address. For HTTPS, trust the certificate in that app or in Windows.").color(theme::MUTED));
+            if let Some(path) = &cert_path {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Certificate").color(theme::MUTED));
+                    ui.label(RichText::new(path.display().to_string()).small());
+                    if ui.small_button("Copy path").clicked() { ui.ctx().copy_text(path.display().to_string()); }
+                    if ui.small_button("Trust HTTPS certificate…").clicked() { confirm_trust = true; }
+                });
+            }
+            if let Some(result) = crate::presentation::requests::result_message(trust_result) { ui.label(RichText::new(result).color(theme::ACCENT)); }
+            if let Some(message) = message.as_deref() { ui.label(RichText::new(message).color(theme::ACCENT)); }
+            if let Some(error) = &error { ui.colored_label(theme::DANGER, format!("Proxy error: {error}")); }
+            if let Some(error) = &history_error { ui.colored_label(theme::DANGER, error); }
+            ui.add_space(6.0);
+            ui.label(RichText::new("URLs and other request metadata are saved on this device. Headers and body previews stay in memory and may contain sensitive data.").small().color(theme::MUTED));
+        });
+
+        ui.add_space(22.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Requests").size(theme::SECTION_SIZE).strong());
+            chip(ui, &format!("{}", entries.len()), theme::MUTED);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Clear").on_hover_text("Empties this list. Saved history is kept.").clicked() {
                     inspection.clear_requests();
                     *selected = None;
                 }
-            });
-            ui.add_space(8.0);
-            ui.label(format!("Proxy address: {ADDRESS}"));
-            ui.label(RichText::new("Configure an app to use this HTTP proxy. For HTTPS, trust the certificate in that app or Windows.").color(theme::MUTED));
-            if let Some(path) = &cert_path {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("CA certificate: {}", path.display()));
-                    if ui.button("Copy certificate path").clicked() { ui.ctx().copy_text(path.display().to_string()); }
-                    if ui.button("Trust HTTPS certificate…").clicked() { confirm_trust = true; }
-                });
-            }
-            if let Some(result) = crate::presentation::requests::result_message(trust_result) { ui.label(result); }
-            ui.label(RichText::new("Request metadata, including URLs, is saved locally. Headers and body previews stay in memory and may contain sensitive data.").small().color(theme::MUTED));
-            if let Some(error) = &history_error { ui.colored_label(theme::DANGER, error); }
-        });
-        ui.add_space(12.0);
-        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE_SOFT)).corner_radius(theme::CARD_RADIUS).inner_margin(18).show(ui, |ui| {
-            ui.label(RichText::new("Launch through proxy").size(19.0).strong());
-            ui.label(RichText::new("The proxy must be running. Browser runtimes receive their native proxy flags automatically.").color(theme::MUTED));
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(executable).hint_text("Executable path").desired_width(360.0));
-                ui.add(egui::TextEdit::singleline(arguments).hint_text("Arguments").desired_width(220.0));
-                if ui.button("Launch").clicked() {
-                    *message = Some(crate::presentation::requests::launch(executable, arguments));
+                ui.checkbox(hide_ja4_differences, "Hide JA4 differences");
+                if ui.button(if paused { "Resume list" } else { "Pause list" }).on_hover_text("Freezes the list; capture and saving continue.").clicked() {
+                    pause_clicked = true;
                 }
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(pid).hint_text("PID to relaunch").desired_width(150.0));
-                if ui.button("Relaunch").clicked() {
-                    match pid.trim().parse::<u32>() {
-                        Ok(value) => { *confirm_pid = Some(value); }
-                        Err(_) => *message = Some("Enter a numeric process ID.".to_owned()),
-                    }
-                }
-                if ui.button("Relaunch all open apps…").clicked() { confirm_relaunch_all = true; }
-            });
-            if let Some(result) = crate::presentation::requests::result_message(relaunch_all_result) { ui.label(result); }
-            if let Some(value) = *confirm_pid {
-                ui.colored_label(theme::WARNING, format!("Relaunching PID {value} force-closes it and starts it again through the proxy without its original arguments. Unsaved work in that process is lost."));
-                ui.horizontal(|ui| {
-                    if ui.button("Force close and relaunch").clicked() {
-                        *confirm_pid = None;
-                        *message = Some(crate::presentation::requests::relaunch(value));
-                    }
-                    if ui.button("Cancel").clicked() { *confirm_pid = None; }
-                });
-            }
-            if let Some(message) = message.as_deref() { ui.label(RichText::new(message).color(theme::ACCENT)); }
         });
-        if let Some(error) = error {
-            ui.add_space(10.0);
-            ui.colored_label(theme::DANGER, format!("Proxy error: {error}"));
-        }
-        if ui.available_width() >= 900.0 {
-            ui.columns(2, |columns| {
-                request_list(&mut columns[0], &entries, selected);
-                let detail = crate::presentation::requests::selected_entry(inspection, *selected);
-                request_details(&mut columns[1], detail.as_ref());
-            });
-        } else {
-            request_list(ui, &entries, selected);
-            let detail = crate::presentation::requests::selected_entry(inspection, *selected);
+        ui.label(RichText::new("Newest first. Select a request to inspect it.").color(theme::MUTED));
+        ui.add_space(10.0);
+        let detail = crate::presentation::requests::selected_entry(inspection, *selected);
+        // Stacked, never side by side: the list needs the full width to show a whole URL.
+        request_list(ui, &entries, selected);
+        if !entries.is_empty() {
+            ui.add_space(12.0);
             request_details(ui, detail.as_ref());
         }
-        saved_history(ui, saved, saved_requested);
 
+        ui.add_space(22.0);
+        egui::CollapsingHeader::new(RichText::new("Launch or relaunch an app through the proxy").size(theme::SECTION_SIZE).strong())
+            .id_salt("launch_tools")
+            .show(ui, |ui| {
+                ui.label(RichText::new("The proxy must be running. Browser runtimes receive their native proxy flags automatically.").color(theme::MUTED));
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::TextEdit::singleline(executable).hint_text("Executable path").desired_width(360.0));
+                    ui.add(egui::TextEdit::singleline(arguments).hint_text("Arguments").desired_width(220.0));
+                    if ui.button("Launch").clicked() {
+                        *message = Some(crate::presentation::requests::launch(executable, arguments));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::TextEdit::singleline(pid).hint_text("PID to relaunch").desired_width(150.0));
+                    if ui.button("Relaunch").clicked() {
+                        match pid.trim().parse::<u32>() {
+                            Ok(value) => { *confirm_pid = Some(value); }
+                            Err(_) => *message = Some("Enter a numeric process ID.".to_owned()),
+                        }
+                    }
+                    if ui.button("Relaunch all open apps…").clicked() { confirm_relaunch_all = true; }
+                });
+                if let Some(result) = crate::presentation::requests::result_message(relaunch_all_result) { ui.label(result); }
+                if let Some(value) = *confirm_pid {
+                    ui.colored_label(theme::WARNING, format!("Relaunching PID {value} force-closes it and starts it again through the proxy without its original arguments. Unsaved work in that process is lost."));
+                    ui.horizontal(|ui| {
+                        if ui.button("Force close and relaunch").clicked() {
+                            *confirm_pid = None;
+                            *message = Some(crate::presentation::requests::relaunch(value));
+                        }
+                        if ui.button("Cancel").clicked() { *confirm_pid = None; }
+                    });
+                }
+            });
+        ui.add_space(8.0);
+        egui::CollapsingHeader::new(RichText::new("Saved request history").size(theme::SECTION_SIZE).strong())
+            .id_salt("saved_history")
+            .show(ui, |ui| saved_history(ui, saved, saved_requested));
+        ui.add_space(20.0);
     });
     if confirm_trust {
         egui::Window::new("Trust AppWatch certificate?")
@@ -162,36 +183,56 @@ pub fn show(
     }
 }
 
-fn request_list(
-    ui: &mut egui::Ui,
-    entries: &[crate::presentation::requests::RequestRow],
-    selected: &mut Option<u64>,
-) {
-    ui.add_space(22.0);
-    ui.label(RichText::new("Requests").size(19.0).strong());
-    ui.label(
-        RichText::new("Most recent first. Select a request to inspect its headers.")
-            .color(theme::MUTED),
-    );
-    ui.add_space(10.0);
+fn chip(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    egui::Frame::new()
+        .fill(theme::SURFACE)
+        .stroke(Stroke::new(1.0, theme::LINE_SOFT))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).small().color(color));
+        });
+}
+
+/// The colour a status reads as: success, redirect, client error, server error.
+fn status_color(status: Option<u16>) -> egui::Color32 {
+    match status {
+        Some(200..=299) => theme::SUCCESS,
+        Some(300..=399) => theme::ACCENT,
+        Some(400..=499) => theme::WARNING,
+        Some(_) => theme::DANGER,
+        None => theme::MUTED,
+    }
+}
+
+fn status_label(status: Option<u16>, websocket: bool) -> RichText {
+    RichText::new(status.map_or_else(
+        || if websocket { "Upgrade".to_owned() } else { "Pending".to_owned() },
+        |status| status.to_string(),
+    ))
+    .color(status_color(status))
+}
+
+fn request_list(ui: &mut egui::Ui, entries: &[RequestRow], selected: &mut Option<u64>) {
     if entries.is_empty() {
         apps::empty(
             ui,
             "No requests captured",
-            "Start the proxy and configure an application to send traffic through it.",
+            "Configure an application to use the proxy above, or launch one through it. Its requests appear here.",
         );
-    } else {
+        return;
+    }
+    card(ui, theme::LINE_SOFT, 12, |ui| {
+        ui.set_min_width(ui.available_width());
         egui::ScrollArea::both()
             .id_salt("request_list")
-            .max_height(240.0)
+            .max_height(360.0)
             .show(ui, |ui| {
                 egui::Grid::new("inspection_requests")
                     .striped(true)
-                    .spacing([20.0, 8.0])
+                    .spacing([18.0, 8.0])
                     .show(ui, |ui| {
-                        for label in [
-                            "Time", "Process", "Method", "Status", "Duration", "JA4", "URL",
-                        ] {
+                        for label in ["Time", "Process", "Method", "Status", "Duration", "JA4", "URL"] {
                             ui.label(RichText::new(label).small().color(theme::MUTED));
                         }
                         ui.end_row();
@@ -199,23 +240,10 @@ fn request_list(
                             ui.label(format::local_time(entry.at));
                             ui.label(&entry.process);
                             ui.label(RichText::new(&entry.method).color(theme::ACCENT));
-                            ui.label(entry.status.map_or_else(
-                                || {
-                                    if entry.websocket {
-                                        "Upgrade".to_owned()
-                                    } else {
-                                        "Pending".to_owned()
-                                    }
-                                },
-                                |status| status.to_string(),
-                            ));
+                            ui.label(status_label(entry.status, entry.websocket));
                             ui.label(duration_label(entry.duration_ms));
                             ui.label(RichText::new(entry.ja4.as_deref().unwrap_or("—")).color(
-                                if entry.ja4_outlier {
-                                    theme::WARNING
-                                } else {
-                                    theme::MUTED
-                                },
+                                if entry.ja4_outlier { theme::WARNING } else { theme::MUTED },
                             ));
                             if ui
                                 .selectable_label(*selected == Some(entry.id), &entry.url)
@@ -227,88 +255,68 @@ fn request_list(
                         }
                     });
             });
-    }
+    });
 }
 
 fn request_details(ui: &mut egui::Ui, entry: Option<&crate::inspection::Entry>) {
-    if let Some(entry) = entry {
-        ui.add_space(22.0);
-        ui.label(RichText::new("Request headers").size(19.0).strong());
-        ui.label(RichText::new(&entry.url).color(theme::MUTED));
-        if let Some(ja4) = &entry.ja4 {
-            ui.label(
-                RichText::new(if entry.ja4_outlier {
-                    format!("JA4: {ja4}  ·  differs from this client baseline")
-                } else {
-                    format!("JA4: {ja4}")
-                })
-                .color(if entry.ja4_outlier {
-                    theme::WARNING
-                } else {
-                    theme::MUTED
-                }),
-            );
-        }
-        ui.label(
-            RichText::new(format!(
-                "Status: {}  ·  Duration: {}",
-                entry
-                    .status
-                    .map_or_else(|| "Pending".to_owned(), |status| status.to_string()),
-                duration_label(entry.duration_ms),
-            ))
-            .color(theme::MUTED),
-        );
+    let Some(entry) = entry else {
+        apps::empty(ui, "No request selected", "Select a request to see its headers and body.");
+        return;
+    };
+    card(ui, theme::ACCENT.gamma_multiply(0.45), 16, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&entry.method).strong().color(theme::ACCENT));
+            ui.label(status_label(entry.status, entry.websocket).strong());
+            ui.label(RichText::new(duration_label(entry.duration_ms)).color(theme::MUTED));
+        });
+        ui.label(RichText::new(&entry.url).color(theme::TEXT));
+        ui.add_space(8.0);
         connection_details(ui, entry);
-        ui.add_space(8.0);
+        ui.add_space(12.0);
+        ui.label(RichText::new("Request headers").size(15.0).strong());
         headers_grid(ui, "inspection_headers", &entry.headers);
-        body_preview(
-            ui,
-            "Request body preview",
-            "inspection_body",
-            &entry.body,
-            entry.body_truncated,
-        );
+        body_preview(ui, "Request body", "inspection_body", &entry.body, entry.body_truncated);
         ui.add_space(16.0);
-        ui.label(RichText::new("Response headers").size(19.0).strong());
-        ui.add_space(8.0);
+        ui.label(RichText::new("Response headers").size(15.0).strong());
         headers_grid(ui, "inspection_response_headers", &entry.response_headers);
-        body_preview(
-            ui,
-            "Response body preview",
-            "inspection_response_body",
-            &entry.response_body,
-            entry.response_body_truncated,
-        );
-    } else {
-        ui.add_space(22.0);
-        apps::empty(
-            ui,
-            "Select a request",
-            "Select a request to view its headers and body.",
-        );
-    }
+        body_preview(ui, "Response body", "inspection_response_body", &entry.response_body, entry.response_body_truncated);
+    });
 }
 
 fn connection_details(ui: &mut egui::Ui, entry: &crate::inspection::Entry) {
-    ui.label(
-        RichText::new(format!(
-            "Process: {}  ·  PID: {}  ·  Client socket: {}  ·  {}",
-            entry.process,
-            entry.pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string()),
-            entry.client,
-            if entry.tls { "TLS (decrypted by the proxy)" } else { "plain HTTP" },
-        ))
-        .color(theme::MUTED),
-    );
-    ui.label(
-        RichText::new(if entry.ja4.is_some() {
-            "Fingerprint: JA4 of this client's TLS handshake."
-        } else {
-            "Fingerprint: unavailable (not TLS, or the tunnel was passed through)."
-        })
-        .color(theme::MUTED),
-    );
+    egui::Grid::new("inspection_connection")
+        .spacing([16.0, 4.0])
+        .show(ui, |ui| {
+            let mut row = |key: &str, value: String, color: egui::Color32| {
+                ui.label(RichText::new(key).small().color(theme::MUTED));
+                ui.label(RichText::new(value).small().color(color));
+                ui.end_row();
+            };
+            row(
+                "Process",
+                match entry.pid {
+                    Some(pid) => format!("{} (PID {pid})", entry.process),
+                    None => format!("{} (PID unknown)", entry.process),
+                },
+                theme::TEXT,
+            );
+            row("Client socket", entry.client.to_string(), theme::TEXT);
+            row(
+                "Transport",
+                if entry.tls { "TLS, decrypted by the proxy" } else { "Plain HTTP" }.to_owned(),
+                theme::TEXT,
+            );
+            row(
+                "JA4",
+                match (&entry.ja4, entry.ja4_outlier) {
+                    (Some(ja4), true) => format!("{ja4}  (differs from this client's first one)"),
+                    (Some(ja4), false) => ja4.clone(),
+                    (None, _) => "Unavailable: not TLS, or the tunnel was passed through".to_owned(),
+                },
+                if entry.ja4_outlier { theme::WARNING } else { theme::TEXT },
+            );
+        });
 }
 
 /// Requests saved by earlier runs too, loaded on demand from the request store.
@@ -317,12 +325,11 @@ fn saved_history(
     saved: &Option<Result<Vec<crate::common::domain::RequestMetadata>, String>>,
     requested: &mut bool,
 ) {
-    ui.add_space(22.0);
-    ui.label(RichText::new("Saved request history").size(19.0).strong());
     ui.label(
         RichText::new("Metadata kept on disk across runs; headers and bodies are never saved.")
             .color(theme::MUTED),
     );
+    ui.add_space(6.0);
     if ui.button("Load latest saved requests").clicked() {
         *requested = true;
     }
@@ -335,13 +342,14 @@ fn saved_history(
             ui.label("No saved requests yet.");
         }
         Some(Ok(items)) => {
+            ui.add_space(8.0);
             egui::ScrollArea::both()
                 .id_salt("saved_requests")
                 .max_height(240.0)
                 .show(ui, |ui| {
                     egui::Grid::new("saved_requests_grid")
                         .striped(true)
-                        .spacing([20.0, 8.0])
+                        .spacing([18.0, 8.0])
                         .show(ui, |ui| {
                             for label in ["Time", "Process", "Method", "Status", "Duration", "JA4", "URL"] {
                                 ui.label(RichText::new(label).small().color(theme::MUTED));
@@ -351,7 +359,7 @@ fn saved_history(
                                 ui.label(format::local_time(item.at));
                                 ui.label(&item.process);
                                 ui.label(RichText::new(&item.method).color(theme::ACCENT));
-                                ui.label(item.status.map_or_else(|| "—".to_owned(), |status| status.to_string()));
+                                ui.label(status_label(item.status, false));
                                 ui.label(duration_label(item.duration_ms));
                                 ui.label(item.fingerprint.as_deref().unwrap_or("—"));
                                 ui.label(&item.url);
@@ -365,7 +373,7 @@ fn saved_history(
 
 fn headers_grid(ui: &mut egui::Ui, id: &str, headers: &[(String, String)]) {
     if headers.is_empty() {
-        ui.label("No headers recorded.");
+        ui.label(RichText::new("No headers recorded.").color(theme::MUTED));
     }
     egui::ScrollArea::horizontal()
         .id_salt((id, "scroll"))
@@ -384,23 +392,21 @@ fn headers_grid(ui: &mut egui::Ui, id: &str, headers: &[(String, String)]) {
 }
 
 fn body_preview(ui: &mut egui::Ui, title: &str, id: &str, body: &[u8], truncated: bool) {
-    ui.add_space(16.0);
-    ui.label(RichText::new(title).size(19.0).strong());
-    ui.label(
-        RichText::new(
-            "Up to 1 MiB captured, the first 64 KiB shown as text. Binary or compressed data may not be readable.",
-        )
-        .color(theme::MUTED),
-    );
+    ui.add_space(12.0);
+    ui.label(RichText::new(title).size(15.0).strong());
     if body.is_empty() {
-        ui.label("No body captured.");
+        ui.label(RichText::new("No body captured.").color(theme::MUTED));
         return;
     }
     egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
         ui.monospace(String::from_utf8_lossy(&body[..body.len().min(PREVIEW_BYTES)]));
     });
     if truncated || body.len() > PREVIEW_BYTES {
-        ui.label(RichText::new("Body preview truncated.").color(theme::MUTED));
+        ui.label(
+            RichText::new("Showing the first 64 KiB as text; up to 1 MiB is captured. Binary or compressed data may not be readable.")
+                .small()
+                .color(theme::MUTED),
+        );
     }
 }
 

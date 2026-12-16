@@ -22,6 +22,9 @@ use crate::{
 
 pub use theme::apply as apply_theme;
 
+/// The widest the page content grows; beyond this the sides stay empty.
+const CONTENT_MAX_WIDTH: f32 = 1280.0;
+
 /// egui view over [`ShellViewModel`]: draws its state and forwards user input to it.
 pub struct AppWatchUi {
     vm: ShellViewModel,
@@ -68,6 +71,11 @@ impl AppWatchUi {
             .fill(theme::PANEL)
             .inner_margin(egui::Margin::symmetric(24, 15))
             .show(ui, |ui| {
+                // Brand and tabs line up with the content column below; the bar itself spans the window.
+                ui.set_min_width(ui.available_width());
+                let full = ui.max_rect();
+                let side = ((full.width() - CONTENT_MAX_WIDTH) / 2.0).max(0.0);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(full.shrink2(egui::vec2(side, 0.0))), |ui| {
                 let wide = ui.available_width() >= 760.0;
                 ui.horizontal_wrapped(|ui| {
                     egui::Frame::new()
@@ -103,6 +111,7 @@ impl AppWatchUi {
                             self.tab_button(ui, tab);
                         }
                     }
+                });
                 });
             });
     }
@@ -199,6 +208,15 @@ impl eframe::App for AppWatchUi {
                     .fill(theme::BG)
                     .inner_margin(egui::Margin::symmetric(28, 24)),
             )
-            .show(ui, |ui| self.content(ui));
+            .show(ui, |ui| {
+                // On a wide window the content stays one readable column in the middle,
+                // not stretched edge to edge or stuck against the left.
+                let full = ui.max_rect();
+                let side = ((full.width() - CONTENT_MAX_WIDTH) / 2.0).max(0.0);
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(full.shrink2(egui::vec2(side, 0.0))),
+                    |ui| self.content(ui),
+                );
+            });
     }
 }
