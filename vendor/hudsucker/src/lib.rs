@@ -91,6 +91,8 @@ pub struct HttpContext {
 pub enum WebSocketContext {
     #[non_exhaustive]
     ClientToServer {
+        /// Application-provided identifier for the upgrade request.
+        request_id: Option<u64>,
         /// Address of the client.
         src: SocketAddr,
         /// URI of the server.
@@ -98,6 +100,8 @@ pub enum WebSocketContext {
     },
     #[non_exhaustive]
     ServerToClient {
+        /// Application-provided identifier for the upgrade request.
+        request_id: Option<u64>,
         /// URI of the server.
         src: Uri,
         /// Address of the client.
@@ -109,6 +113,10 @@ pub enum WebSocketContext {
 ///
 /// Each request/response pair is passed to the same instance of the handler.
 pub trait HttpHandler: Clone + Send + Sync + 'static {
+    /// Optional identifier passed to the WebSocket handler for this request.
+    fn websocket_request_id(&self) -> Option<u64> {
+        None
+    }
     /// This handler will be called for each HTTP request. It can either return
     /// a modified request, or a response. If a request is returned, it will
     /// be sent to the upstream server. If a response is returned, it will

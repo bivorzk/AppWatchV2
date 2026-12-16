@@ -153,7 +153,8 @@ and cannot be inspected through this proxy.
 - HTTP/3 and QUIC payloads cannot be decrypted
 - HTTPS inspection requires the target application to use the AppWatch proxy
 - JA4 fingerprints exist only for TLS connections that reach the proxy
-- WebSocket connections are forwarded, but their messages are not displayed
+- WebSocket text and binary messages are shown as bounded, in-memory previews;
+  connections passed through without interception cannot be inspected
 - Applications using certificate pinning may reject intercepted HTTPS traffic
 - Some applications ignore proxy configuration
 - Relaunching force-closes the process and starts it without its original

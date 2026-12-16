@@ -273,6 +273,9 @@ fn request_details(ui: &mut egui::Ui, entry: Option<&crate::inspection::Entry>) 
         ui.label(RichText::new(&entry.url).color(theme::TEXT));
         ui.add_space(8.0);
         connection_details(ui, entry);
+        if entry.websocket {
+            websocket_messages(ui, entry);
+        }
         ui.add_space(12.0);
         ui.label(RichText::new("Request headers").size(15.0).strong());
         headers_grid(ui, "inspection_headers", &entry.headers);
@@ -281,6 +284,31 @@ fn request_details(ui: &mut egui::Ui, entry: Option<&crate::inspection::Entry>) 
         ui.label(RichText::new("Response headers").size(15.0).strong());
         headers_grid(ui, "inspection_response_headers", &entry.response_headers);
         body_preview(ui, "Response body", "inspection_response_body", &entry.response_body, entry.response_body_truncated);
+    });
+}
+
+fn websocket_messages(ui: &mut egui::Ui, entry: &crate::inspection::Entry) {
+    ui.add_space(12.0);
+    ui.label(RichText::new("WebSocket messages").size(15.0).strong());
+    ui.label(RichText::new("Text and binary message previews are kept in memory only. They may contain sensitive data.").small().color(theme::MUTED));
+    if entry.websocket_messages_dropped > 0 {
+        ui.label(RichText::new(format!("{} older messages removed", entry.websocket_messages_dropped)).small().color(theme::MUTED));
+    }
+    if entry.websocket_messages.is_empty() {
+        ui.label(RichText::new("No messages observed yet.").color(theme::MUTED));
+    }
+    egui::ScrollArea::vertical().id_salt(("websocket_messages", entry.id)).max_height(240.0).show(ui, |ui| {
+        for message in &entry.websocket_messages {
+            ui.separator();
+            ui.label(RichText::new(format!("{} · {} · {} bytes", format::local_time(message.at), if message.outgoing { "Sent" } else { "Received" }, message.length)).small().color(theme::MUTED));
+            if message.binary {
+                let hex = message.preview.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ");
+                ui.monospace(hex);
+            } else {
+                ui.monospace(String::from_utf8_lossy(&message.preview));
+            }
+            if message.length > message.preview.len() { ui.label(RichText::new("Preview truncated.").small().color(theme::MUTED)); }
+        }
     });
 }
 

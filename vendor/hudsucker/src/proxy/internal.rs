@@ -416,6 +416,7 @@ where
         let (server_sink, server_stream) = server_socket.split();
         let (client_sink, client_stream) = client_socket.split();
 
+        let request_id = self.http_handler.websocket_request_id();
         let InternalProxy {
             websocket_handler, ..
         } = self;
@@ -425,6 +426,7 @@ where
             client_sink,
             websocket_handler.clone(),
             WebSocketContext::ServerToClient {
+                request_id,
                 src: uri.clone(),
                 dst: self.client_addr,
             },
@@ -435,6 +437,7 @@ where
             server_sink,
             websocket_handler,
             WebSocketContext::ClientToServer {
+                request_id,
                 src: self.client_addr,
                 dst: uri,
             },

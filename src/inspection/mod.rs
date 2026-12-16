@@ -15,16 +15,16 @@ use std::{
 use http_body_util::BodyExt;
 
 use crate::{
-    inspection::history::History,
-    traffic::network::{FlowKey, Protocol},
-    platform::IpHelperSocketOwners,
     common::{
         domain::RequestMetadata,
         ports::{RequestStoreFactory, SocketOwners},
     },
+    inspection::history::History,
+    platform::IpHelperSocketOwners,
+    traffic::network::{FlowKey, Protocol},
 };
 use hudsucker::{
-    Body, HttpContext, HttpHandler, Proxy, RequestOrResponse,
+    Body, HttpContext, HttpHandler, Proxy, RequestOrResponse, WebSocketContext, WebSocketHandler,
     certificate_authority::RcgenAuthority,
     hyper::{Request, Response},
     rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose},
@@ -46,6 +46,9 @@ const MAX_REQUESTS: usize = 500;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Body bytes kept across all listed requests; the oldest requests go first.
 const MAX_TOTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
+// Across 500 entries, previews use at most about 25 MiB, separately from the body budget.
+const MAX_WEBSOCKET_MESSAGES: usize = 50;
+const MAX_WEBSOCKET_PREVIEW_BYTES: usize = 1024;
 pub const ADDRESS: &str = "127.0.0.1:8888";
 
 #[derive(Clone, Debug)]
@@ -59,6 +62,8 @@ pub struct Entry {
     pub response_headers: Vec<(String, String)>,
     pub status: Option<u16>,
     pub websocket: bool,
+    pub websocket_messages: VecDeque<WebSocketMessage>,
+    pub websocket_messages_dropped: u64,
     pub tls: bool,
     pub body: Vec<u8>,
     pub body_truncated: bool,
@@ -72,6 +77,66 @@ pub struct Entry {
     /// The client socket that reached the proxy, and the process that owns it.
     pub client: SocketAddr,
     pub pid: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WebSocketMessage {
+    pub at: i64,
+    pub outgoing: bool,
+    pub binary: bool,
+    pub preview: Vec<u8>,
+    pub length: usize,
+}
+
+#[derive(Clone)]
+struct WebSocketCapture {
+    shared: Inspection,
+}
+
+impl WebSocketHandler for WebSocketCapture {
+    async fn handle_message(
+        &mut self,
+        ctx: &WebSocketContext,
+        message: hudsucker::tokio_tungstenite::tungstenite::Message,
+    ) -> Option<hudsucker::tokio_tungstenite::tungstenite::Message> {
+        use hudsucker::tokio_tungstenite::tungstenite::Message;
+        let (id, outgoing) = match ctx {
+            WebSocketContext::ClientToServer { request_id, .. } => (*request_id, true),
+            WebSocketContext::ServerToClient { request_id, .. } => (*request_id, false),
+        };
+        let data = match &message {
+            Message::Text(text) => Some((false, text.as_bytes())),
+            Message::Binary(bytes) => Some((true, bytes.as_ref())),
+            _ => None,
+        };
+        if let (Some(id), Some((binary, bytes))) = (id, data) {
+            record_websocket_message(&self.shared, id, outgoing, binary, bytes);
+        }
+        Some(message)
+    }
+}
+
+fn record_websocket_message(
+    shared: &Inspection,
+    id: u64,
+    outgoing: bool,
+    binary: bool,
+    bytes: &[u8],
+) {
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = state.entries.iter_mut().rev().find(|entry| entry.id == id) {
+        if entry.websocket_messages.len() >= MAX_WEBSOCKET_MESSAGES {
+            entry.websocket_messages.pop_front();
+            entry.websocket_messages_dropped += 1;
+        }
+        entry.websocket_messages.push_back(WebSocketMessage {
+            at: chrono::Utc::now().timestamp(),
+            outgoing,
+            binary,
+            preview: bytes[..bytes.len().min(MAX_WEBSOCKET_PREVIEW_BYTES)].to_vec(),
+            length: bytes.len(),
+        });
+    }
 }
 
 #[derive(Default)]
@@ -220,6 +285,9 @@ fn run(directory: &Path, stop: oneshot::Receiver<()>, shared: Inspection) -> Res
             .with_listener(listener)
             .with_ca(ca)
             .with_rustls_connector(aws_lc_rs::default_provider())
+            .with_websocket_handler(WebSocketCapture {
+                shared: shared.clone(),
+            })
             .with_http_handler(Handler {
                 shared,
                 id: None,
@@ -407,6 +475,9 @@ fn process_for_client(client: SocketAddr) -> (String, Option<u32>) {
 }
 
 impl HttpHandler for Handler {
+    fn websocket_request_id(&self) -> Option<u64> {
+        self.id
+    }
     async fn on_client_hello(&mut self, ctx: &HttpContext, record: &[u8]) {
         self.tls = true;
         self.ja4 = ja4::parse_ja4(record, false).map(|result| result.to_string());
@@ -441,7 +512,9 @@ impl HttpHandler for Handler {
         let id = state.next_id;
         self.id = Some(id);
         let headers = capture_headers(req.headers());
-        while state.entries.len() >= MAX_REQUESTS || stored_body_bytes(&state.entries) > MAX_TOTAL_BODY_BYTES {
+        while state.entries.len() >= MAX_REQUESTS
+            || stored_body_bytes(&state.entries) > MAX_TOTAL_BODY_BYTES
+        {
             if state.entries.pop_front().is_none() {
                 break;
             }
@@ -462,6 +535,8 @@ impl HttpHandler for Handler {
             response_headers: Vec::new(),
             status: None,
             websocket,
+            websocket_messages: VecDeque::new(),
+            websocket_messages_dropped: 0,
             tls: self.tls,
             body: Vec::new(),
             body_truncated: false,
@@ -555,6 +630,61 @@ impl HttpHandler for Handler {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn websocket_previews_are_bounded_and_evicted_requests_are_ignored() {
+        use super::*;
+        let shared = Inspection::default();
+        shared.state.lock().unwrap().entries.push_back(Entry {
+            id: 7,
+            at: 1,
+            method: "GET".into(),
+            process: "browser".into(),
+            url: "ws://example.test/".into(),
+            headers: Vec::new(),
+            response_headers: Vec::new(),
+            status: None,
+            websocket: true,
+            websocket_messages: VecDeque::new(),
+            websocket_messages_dropped: 0,
+            tls: false,
+            body: Vec::new(),
+            body_truncated: false,
+            response_body: Vec::new(),
+            response_body_truncated: false,
+            duration_ms: None,
+            started: Instant::now(),
+            ja4: None,
+            ja4_outlier: false,
+            client: "127.0.0.1:50000".parse().unwrap(),
+            pid: Some(42),
+        });
+        for i in 0..=MAX_WEBSOCKET_MESSAGES {
+            record_websocket_message(
+                &shared,
+                7,
+                true,
+                false,
+                &vec![i as u8; MAX_WEBSOCKET_PREVIEW_BYTES + 1],
+            );
+        }
+        let state = shared.state.lock().unwrap();
+        let entry = &state.entries[0];
+        assert_eq!(entry.websocket_messages.len(), MAX_WEBSOCKET_MESSAGES);
+        assert_eq!(entry.websocket_messages_dropped, 1);
+        assert_eq!(entry.websocket_messages[0].preview[0], 1);
+        assert_eq!(
+            entry.websocket_messages[0].preview.len(),
+            MAX_WEBSOCKET_PREVIEW_BYTES
+        );
+        assert_eq!(
+            entry.websocket_messages[0].length,
+            MAX_WEBSOCKET_PREVIEW_BYTES + 1
+        );
+        drop(state);
+        shared.clear_requests();
+        record_websocket_message(&shared, 7, true, false, b"ignored");
+        assert!(shared.state.lock().unwrap().entries.is_empty());
+    }
+    #[test]
     fn request_presentation_loads_details_only_for_selected_entry() {
         use super::*;
         let inspection = Inspection::default();
@@ -568,6 +698,8 @@ mod tests {
             response_headers: Vec::new(),
             status: Some(200),
             websocket: false,
+            websocket_messages: VecDeque::new(),
+            websocket_messages_dropped: 0,
             tls: false,
             body: b"request body".to_vec(),
             body_truncated: false,
@@ -764,6 +896,9 @@ mod tests {
             .with_listener(listener)
             .with_ca(ca)
             .with_rustls_connector(aws_lc_rs::default_provider())
+            .with_websocket_handler(WebSocketCapture {
+                shared: shared.clone(),
+            })
             .with_http_handler(Handler {
                 shared: shared.clone(),
                 id: None,
@@ -833,8 +968,10 @@ mod tests {
         let ws_task = tokio::spawn(async move {
             let (socket, _) = server.accept().await.unwrap();
             let mut ws = accept_async(socket).await.unwrap();
-            let message = ws.next().await.unwrap().unwrap();
-            ws.send(message).await.unwrap();
+            for _ in 0..2 {
+                let message = ws.next().await.unwrap().unwrap();
+                ws.send(message).await.unwrap();
+            }
         });
         let mut socket = tokio::net::TcpStream::connect(proxy_address).await.unwrap();
         socket
@@ -857,7 +994,42 @@ mod tests {
             ws.next().await.unwrap().unwrap().into_text().unwrap(),
             "hello"
         );
+        ws.send(Message::Binary(vec![0, 1, 255].into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            ws.next().await.unwrap().unwrap().into_data().as_ref(),
+            &[0, 1, 255]
+        );
         ws_task.await.unwrap();
+        {
+            let state = shared.state.lock().unwrap();
+            let entry = state
+                .entries
+                .iter()
+                .find(|entry| entry.url.contains("/socket"))
+                .unwrap();
+            assert!(entry.websocket);
+            assert_eq!(entry.websocket_messages.len(), 4);
+            assert!(
+                entry
+                    .websocket_messages
+                    .iter()
+                    .any(|message| message.outgoing && message.preview == b"hello")
+            );
+            assert!(
+                entry
+                    .websocket_messages
+                    .iter()
+                    .any(|message| !message.outgoing && message.preview == b"hello")
+            );
+            assert!(entry.websocket_messages.iter().any(|message| message.binary
+                && message.outgoing
+                && message.preview == [0, 1, 255]));
+            assert!(entry.websocket_messages.iter().any(|message| message.binary
+                && !message.outgoing
+                && message.preview == [0, 1, 255]));
+        }
         proxy_task.abort();
         fs::remove_file(cert).unwrap();
         fs::remove_file(dir.join("inspection-ca.bin")).unwrap();
